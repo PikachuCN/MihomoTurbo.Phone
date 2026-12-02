@@ -8,44 +8,68 @@
 
 ## 项目简介
 
-**MihomoTurbo 手机版**基于桌面端 MihomoTurbo Pro 的精简模式与多协议 VPN 引擎重新设计，面向 Android 8.0 及以上设备（`minSdk 26`，适配 Android 15/16 16KB 内存页对齐）。
+**MihomoTurbo 手机版**基于桌面端 MihomoTurbo Pro 的精简模式与多协议 VPN 引擎重新设计，面向 Android 8.0 及以上设备（`minSdk 26`，全面适配 Android 15/16 16KB 内存页对齐规范）。
 
 应用刻意剥离桌面端重型诊断与专家优化模块，将体积、内存与交互全部聚焦在手机日常最高频的核心体验上：
-- **单进程原生轻量架构**：无 WebView、无 Flutter 引擎、无独立子进程常驻开销，结合 R8 全量裁剪与 `arm64-v8a` 单架构发布包，保持极低内存与紧凑体积。
-- **精简模式美学复刻**：严格延续 Linear / Apple 克制中性色板、1dp 细线描边与零表情符号规范，支持跟随系统深浅色与顶栏一键切换。
+- **单进程原生轻量架构**：无 WebView、无 Flutter 引擎、无独立子进程常驻开销，结合 R8 全量裁剪、`arm64-v8a` 单架构发布包与 Android APSv2 动态重定位压缩，保持极低内存与紧凑体积。
+- **精简 4 标签与克制美学**：底栏固定为 `代理` / `VPN` / `订阅` / `设置` 四个高频标签，严格延续 Linear / Apple 中性色板、1dp 细线描边与零表情符号规范，支持跟随系统深浅色与顶栏一键切换。
 - **防风控手动策略**：默认智能分组全部采用纯手动 `select` 策略组（`节点选择`、`VPN 出口`、`AI 专用`、`流媒体解锁`、`<中文地区>节点`），杜绝自动跳 IP 引发的服务风控；同时完整兼容订阅原始分组模式。
 
 ---
 
-## 核心特性
+## 核心功能特性
 
-### 1. 精简模式首屏「代理」页
-- **一键控制卡片**：集成代理总开关、`规则 / 全局 / 直连` 三态分段开关，以及 `虚拟网卡 TUN`、`分应用代理`、`局域网共享` 三个高频快捷芯片。
-- **高频单手操控**：横向策略组胶囊、节点实时搜索、排序循环（默认序 / 按延迟 / 按速度）、单节点与整组延迟测速、以及单列紧凑节点卡片（自动剥离国旗 Emoji，清晰展示中文地区、协议徽章与被动实测峰值 `Mbps`）。
-- **被动实测网速与一键释存**：日常浏览或下载时通过 250ms 采样与 2s 持续滑窗自动记录节点真实吞吐峰值；底部遥测条实时展示上下行速率与内存占用，点击内存胶囊即可触发 Go GC 与内存归还。
+### 1. 精简模式首屏「代理」页（1:1 复刻桌面精简模式）
+- **核心控制卡片**：集成代理总开关、`规则 / 全局 / 直连` 三态分段开关，以及 `虚拟网卡 TUN`、`分应用代理`、`局域网共享` 三个高频快捷状态芯片。
+- **单手高频操控**：横向策略组胶囊、实时节点搜索、排序循环（默认序 / 按延迟 / 按速度）、单节点与整组延迟测速、以及单列紧凑节点卡片（自动剥离国旗 Emoji，清晰展示中文地区名、协议徽章与被动实测峰值 `Mbps`）。
+- **被动实测峰值网速与一键释存**：日常浏览或下载时通过 250ms 采样与 2s 持续滑窗自动记录节点真实吞吐峰值并持久化反哺展示；底部紧凑遥测条实时呈现上下行速率与内存占用，点击内存胶囊即可立即触发 Go GC 与内存归还。
 
-### 2. 完整 8 协议 VPN 中心
+### 2. 完整 8 协议「VPN 中心」
 - **零配置组网**：内置纯 Go 编译的 **Tailscale**（支持自定义 Headscale 与日志自动捕获浏览器授权链接）、**EasyTier**（多 Peer 与实例状态追踪）与 **ZeroTier**（自动提取 10 位节点 ID、SSO 授权链接与自定义 Planet/Moon）。
 - **点对点与企业隧道**：完整支持 **WireGuard / AmneziaWG**、**OpenVPN**（支持内联证书）、**SSH**、**MASQUE** 与 **TrustTunnel**。
-- **开箱即用的分流与安全**：支持 `.conf` / `.ovpn` / YAML 一键导入、内网 CIDR 与域名分流前置规则、协议自动 DNS（`tailscale://`、`easytier://` 及自定义 `nameserver-policy`）、TCP/HTTP 连通性探活，以及无订阅节点的**独立 VPN 运行模式**。
-- **硬件级密库保护**：所有 VPN 私钥与凭据以 AES-256-GCM 加密保存在 `vpn_secrets.enc`，主密钥由 Android Keystore 硬件加密封装，应用启动时动态解封注入内存，绝不落盘明文密钥。
+- **多形态导入与独立运行**：支持 `.conf` / `.ovpn` / YAML 一键导入与扫码导入、内网 CIDR 与域名分流前置规则、协议自动 DNS（`tailscale://`、`easytier://` 及自定义 `nameserver-policy`）、TCP/HTTP 连通性探活，以及无订阅节点的**独立 VPN 运行模式**。
+- **Keystore 硬件保护 AES-256-GCM 密库**：所有 VPN 私钥与凭据均以 AES-256-GCM 加密保存在 `vpn_secrets.enc`，32 字节主密钥由 Android Keystore 硬件加密封装，应用启动时动态解封并经 JNI 注入 Go 内存，绝不落盘明文密钥。
 
-### 3. 订阅管理与轻量扫码
+### 3. 「订阅」管理与 CameraX + ZXing 轻量扫码
 - 支持订阅链接、剪贴板文本、本地 `.yaml` 文件与多协议节点 URI（`vmess`、`vless`、`trojan`、`ss`、`ssr`、`hysteria2`、`tuic`、`wireguard`、`anytls` 等）解析与指纹去重。
-- 基于 **CameraX + ZXing Core** 实现极轻量二维码扫码（含闪光灯与相册选图识别），无需引入体积庞大的 ML Kit。
-- 支持一键切换「智能纯手动分组」与「订阅原始分组」。
+- 基于 **CameraX + ZXing Core** 实现极轻量二维码扫码（含闪光灯切换与相册选图识别），无需引入体积庞大的 ML Kit。
+- 支持一键切换「智能纯手动分组」与「订阅原始分组」，并兼容桌面端 MihomoTurbo 导出配置模板。
 
-### 4. Android 原生系统集成与诊断
-- **免 Root 虚拟网卡 TUN**：通过 Android `VpnService` 结合 Mihomo `gVisor` TUN 协议栈接管系统流量，并经 JNI 直调 `VpnService.protect(fd)` 彻底避免出站回环。
-- **分应用代理**：支持全部代理、白名单（仅选中应用走代理）与黑名单（绕过选中应用）三种模式，按应用名与包名快速检索。
-- **系统联动**：常驻前台实时网速通知（带一键断开动作）、系统下拉控制中心快捷磁贴（`TileService`）、以及 Wi-Fi / 蜂窝网络切换自动清理旧连接与 DNS 缓存。
-- **按需诊断与离线 GeoIP**：内置约 230 KB 轻量 CN+Private `Country.mmdb` 实现开箱即用国内直连，设置页支持一键联网更新完整版 GeoIP 数据库，并可按需展开活跃连接与运行日志抽屉排查问题。
+### 4. 「设置」、分应用代理、诊断抽屉与 Android 原生系统集成
+- **免 Root 虚拟网卡 TUN**：通过 Android `VpnService` 结合 Mihomo `gVisor` TUN 协议栈接管系统流量，并经 JNI 直调 `VpnService.protect(fd)` 彻底避免出站回环；同时支持纯本地 MixedPort 代理模式。
+- **分应用代理**：支持全部代理、白名单（仅选中应用走代理）与黑名单（跳过选中应用）三种模式，按应用名称与包名快速搜索筛选。
+- **系统级保活与快捷操控**：常驻前台实时网速通知（实时刷新当前节点、模式、上下行速率与一键「断开连接」动作）、系统下拉控制中心快捷磁贴（`TileService` 同步状态与一键启停），以及 Wi-Fi / 蜂窝网络切换自动清理旧连接与 DNS 缓存。
+- **轻量诊断与离线 GeoIP**：按需展开「活跃连接」与「运行日志」全屏抽屉便于排查代理与 VPN 握手日志；内置 228.5 KB 轻量 CN+Private `Country.mmdb` 实现开箱即用国内直连，设置页支持多镜像一键更新完整版数据库或本地导入。
+
+---
+
+## 工程验收与体积指标
+
+### 自动化测试与静态检查结果
+
+| 验收维度 | 检查项 | 实测结果 |
+| --- | --- | --- |
+| Go 核心静态检查 | `go vet -tags with_gvisor ./...` | **0 警告 / 0 错误** |
+| Go 核心单元测试 | `go test -tags with_gvisor -count=1 ./...` | **6/6 包全部通过**（覆盖 `model`、`store`、`subscription`、8 协议 `vpn`、`proxycore`、`bridge`） |
+| Android 单元测试 | `.\gradlew.bat :app:testDebugUnitTest` | **13/13 用例全部通过** |
+| Android Lint 静态检查 | `.\gradlew.bat :app:lintDebug` | **0 Error / 0 代码 Warning** |
+| 原生 JNI 与页对齐校验 | `llvm-readelf`（`arm64-v8a` / `x86_64`） | **全部 4 个 LOAD 段 `Align=0x4000`（16KB 页对齐），5 个 JNI 导出符号完整** |
+
+### Release `arm64-v8a` APK 实测体积构成
+
+| 产物 / 组成项 | 实测体积 | 技术说明 |
+| --- | --- | --- |
+| `app-release.apk`（单 `arm64-v8a`） | **67.34 MB** | 开启 R8 全量裁剪、资源压缩与 `useLegacyPackaging = false`，满足 `zipalign -P 16` 严格 16KB 页对齐 |
+| 核心库：`libmihomocore.so`（全 8 协议） | **64.71 MB**（未压缩 `STORED`） | 启用 `-tags "with_gvisor,cmfa,with_low_memory,no_fake_tcp"` 与 APSv2 动态重定位压缩（`-Wl,--pack-dyn-relocs=android`），较优化前 72.52 MB 直降 7.81 MB |
+| 应用代码：R8 单 DEX（`classes.dex`） | **1.60 MB**（压缩后） | Kotlin + Jetpack Compose + CameraX + ZXing Core 全量逻辑，零 `material-icons-extended` / ML Kit |
+| 内置地理库：轻量 CN+Private `Country.mmdb` | **228.5 KB** | 开箱即用 `GEOIP,CN,DIRECT`，完整版支持在设置页按需一键更新 |
+| Zip / AAB 网络分发压缩体积 | **约 24 MB** | APK 内 `.so` 按 Android 15/16 规范采用未压缩 `STORED` 直接内存映射（安装时免二次解压到 `/data/app/.../lib`，降低实际装机磁盘占用），网络压缩分发体积约 24 MB |
 
 ---
 
 ## 实机界面预览
 
-> 实机与模拟器双主题截图将在核心与 UI 联调验收阶段补充至 `docs/screenshots/` 目录。
+> 实机与模拟器双主题截图将在后续真机/模拟器视觉截图归档后补充至 `docs/screenshots/` 目录。
 
 | 页面 | 浅色模式 | 深色模式 |
 | --- | --- | --- |
@@ -80,7 +104,7 @@ flowchart TB
         CShim["core/cmd/androidlib (16KB 页对齐 ELF)"]
     end
 
-    subgraph GoCore["内嵌 Go 核心层 (libmihomocore.so, -tags with_gvisor,cmfa)"]
+    subgraph GoCore["内嵌 Go 核心层 (libmihomocore.so, -tags with_gvisor,cmfa,with_low_memory,no_fake_tcp)"]
         Router["core/bridge (JSON-RPC 路由器与事件广播)"]
         CoreMgr["core/proxycore (Mihomo v1.19.34 / TUN FD / 实测网速 / 低内存)"]
         VPNMod["core/vpn (8 协议构建 / 导入 / 状态追踪 / AES-GCM 密库)"]
@@ -115,9 +139,9 @@ flowchart TB
 | `core/` | 独立 Go Module（`mihomoturbo-phone/core`），包含代理内核、订阅、8 协议 VPN、纯 Go JSON-RPC 与 JNI 入口 |
 | `core/cmd/androidlib/` | Android JNI 共享库编译入口（输出 `libmihomocore.so`） |
 | `android/` | Android Gradle 工程（Gradle 8.11.1 + AGP 8.7.3 + Kotlin 2.1.0 + Jetpack Compose） |
-| `android/app/src/main/assets/geo/` | 内置轻量 CN+Private `Country.mmdb` 离线地理库 |
+| `android/app/src/main/assets/geo/` | 内置轻量 CN+Private `Country.mmdb` 离线地理库（228.5 KB） |
 | `android/app/src/main/res/` | 应用多分辨率与自适应图标、中文文案、Edge-to-Edge 深浅主题与备份排除规则 |
-| `scripts/build-core.ps1` | 自动定位本机 Android NDK 并交叉编译 16KB 页对齐 `libmihomocore.so` |
+| `scripts/build-core.ps1` | 自动定位本机 Android NDK 并交叉编译 16KB 页对齐与重定位压缩的 `libmihomocore.so` |
 | `scripts/build-apk.ps1` | 串联 Go 单元测试、JNI 核心编译与 Gradle APK 打包并统计体积 |
 
 ---
@@ -131,7 +155,7 @@ flowchart TB
 | **Go** | `1.26+` | 用于单元测试与交叉编译内嵌 Mihomo 核心 |
 | **JDK** | `JDK 21`（Android Studio JBR） | 运行 Gradle 8.11.1 与 Android 构建任务 |
 | **Android SDK** | API `35`（Android 15） | 需包含 `platforms/android-35` 与 `platform-tools` |
-| **Android NDK** | `r27c`（`27.2.12479018`）或更高 27.x/28.x | 需支持 Android 15/16 16KB 内存页对齐链接参数 |
+| **Android NDK** | `r27c`（`27.2.12479018`）或更高 27.x/28.x | 需支持 Android 15/16 16KB 内存页对齐与 APSv2 重定位压缩链接参数 |
 
 ### 1. 运行 Go 核心检查与单元测试
 
