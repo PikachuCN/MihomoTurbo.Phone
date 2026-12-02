@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MihomoTurbo</string>
+    <string name="tile_label">MihomoTurbo</string>
+    <string name="tile_subtitle_stopped">未连接</string>
+    <string name="tile_subtitle_connecting">连接中</string>
+    <string name="tile_subtitle_running">运行中</string>
+
+    <string name="notification_channel_vpn_name">代理与 VPN 服务</string>
+    <string name="notification_channel_vpn_desc">显示实时代理状态、当前节点与上下行速率</string>
+    <string name="notification_vpn_title_running">MihomoTurbo 运行中</string>
+    <string name="notification_vpn_title_connecting">正在启动代理内核</string>
+    <string name="notification_action_disconnect">断开连接</string>
+
+    <string name="vpn_permission_denied">未授予系统 VPN 权限，无法开启虚拟网卡接管</string>
+    <string name="camera_permission_rationale">扫码导入订阅或 VPN 配置需要相机权限</string>
+</resources>

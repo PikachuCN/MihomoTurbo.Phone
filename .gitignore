@@ -1,0 +1,46 @@
+# Gradle 与 Android 构建产物
+.gradle/
+android/.gradle/
+android/build/
+android/app/build/
+android/**/build/
+android/captures/
+android/.navigation/
+android/local.properties
+android/.cxx/
+android/app/.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# 原生共享库产物（由 scripts/build-core.ps1 编译生成，不纳入版本库）
+*.so
+*.h
+android/app/src/main/jniLibs/
+
+# Go 构建与测试临时文件
+core/build/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# IDE 与编辑器配置
+.idea/
+android/.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 日志、签名密钥与临时文件
+*.log
+*.jks
+*.keystore
+*.tmp
+*.bak
+.commit_msg*.txt
+commit_msg*.txt

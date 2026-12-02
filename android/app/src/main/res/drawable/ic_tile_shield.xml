@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 简洁单色极速闪电徽标，用于系统下拉快捷磁贴 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M13.6,2.2L4.9,13.1C4.5,13.6 4.85,14.3 5.5,14.3H11.1L10.1,21.4C10.0,22.05 10.8,22.4 11.2,21.85L19.1,10.9C19.5,10.38 19.13,9.65 18.48,9.65H12.95L14.4,2.65C14.52,2.05 13.95,1.75 13.6,2.2Z" />
+</vector>

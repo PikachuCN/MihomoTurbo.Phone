@@ -1,0 +1,182 @@
+<div align="center">
+  <h1>MihomoTurbo 手机版（Android）</h1>
+  <p><strong>轻便小巧、克制精致的 Android 原生代理与多协议 VPN 客户端</strong></p>
+  <p>Kotlin + Jetpack Compose + 内嵌 Go Mihomo (v1.19.34) 单进程 JNI 架构 · 完整 8 协议 VPN 中心 · 零表情符号极简美学</p>
+</div>
+
+---
+
+## 项目简介
+
+**MihomoTurbo 手机版**基于桌面端 MihomoTurbo Pro 的精简模式与多协议 VPN 引擎重新设计，面向 Android 8.0 及以上设备（`minSdk 26`，适配 Android 15/16 16KB 内存页对齐）。
+
+应用刻意剥离桌面端重型诊断与专家优化模块，将体积、内存与交互全部聚焦在手机日常最高频的核心体验上：
+- **单进程原生轻量架构**：无 WebView、无 Flutter 引擎、无独立子进程常驻开销，结合 R8 全量裁剪与 `arm64-v8a` 单架构发布包，保持极低内存与紧凑体积。
+- **精简模式美学复刻**：严格延续 Linear / Apple 克制中性色板、1dp 细线描边与零表情符号规范，支持跟随系统深浅色与顶栏一键切换。
+- **防风控手动策略**：默认智能分组全部采用纯手动 `select` 策略组（`节点选择`、`VPN 出口`、`AI 专用`、`流媒体解锁`、`<中文地区>节点`），杜绝自动跳 IP 引发的服务风控；同时完整兼容订阅原始分组模式。
+
+---
+
+## 核心特性
+
+### 1. 精简模式首屏「代理」页
+- **一键控制卡片**：集成代理总开关、`规则 / 全局 / 直连` 三态分段开关，以及 `虚拟网卡 TUN`、`分应用代理`、`局域网共享` 三个高频快捷芯片。
+- **高频单手操控**：横向策略组胶囊、节点实时搜索、排序循环（默认序 / 按延迟 / 按速度）、单节点与整组延迟测速、以及单列紧凑节点卡片（自动剥离国旗 Emoji，清晰展示中文地区、协议徽章与被动实测峰值 `Mbps`）。
+- **被动实测网速与一键释存**：日常浏览或下载时通过 250ms 采样与 2s 持续滑窗自动记录节点真实吞吐峰值；底部遥测条实时展示上下行速率与内存占用，点击内存胶囊即可触发 Go GC 与内存归还。
+
+### 2. 完整 8 协议 VPN 中心
+- **零配置组网**：内置纯 Go 编译的 **Tailscale**（支持自定义 Headscale 与日志自动捕获浏览器授权链接）、**EasyTier**（多 Peer 与实例状态追踪）与 **ZeroTier**（自动提取 10 位节点 ID、SSO 授权链接与自定义 Planet/Moon）。
+- **点对点与企业隧道**：完整支持 **WireGuard / AmneziaWG**、**OpenVPN**（支持内联证书）、**SSH**、**MASQUE** 与 **TrustTunnel**。
+- **开箱即用的分流与安全**：支持 `.conf` / `.ovpn` / YAML 一键导入、内网 CIDR 与域名分流前置规则、协议自动 DNS（`tailscale://`、`easytier://` 及自定义 `nameserver-policy`）、TCP/HTTP 连通性探活，以及无订阅节点的**独立 VPN 运行模式**。
+- **硬件级密库保护**：所有 VPN 私钥与凭据以 AES-256-GCM 加密保存在 `vpn_secrets.enc`，主密钥由 Android Keystore 硬件加密封装，应用启动时动态解封注入内存，绝不落盘明文密钥。
+
+### 3. 订阅管理与轻量扫码
+- 支持订阅链接、剪贴板文本、本地 `.yaml` 文件与多协议节点 URI（`vmess`、`vless`、`trojan`、`ss`、`ssr`、`hysteria2`、`tuic`、`wireguard`、`anytls` 等）解析与指纹去重。
+- 基于 **CameraX + ZXing Core** 实现极轻量二维码扫码（含闪光灯与相册选图识别），无需引入体积庞大的 ML Kit。
+- 支持一键切换「智能纯手动分组」与「订阅原始分组」。
+
+### 4. Android 原生系统集成与诊断
+- **免 Root 虚拟网卡 TUN**：通过 Android `VpnService` 结合 Mihomo `gVisor` TUN 协议栈接管系统流量，并经 JNI 直调 `VpnService.protect(fd)` 彻底避免出站回环。
+- **分应用代理**：支持全部代理、白名单（仅选中应用走代理）与黑名单（绕过选中应用）三种模式，按应用名与包名快速检索。
+- **系统联动**：常驻前台实时网速通知（带一键断开动作）、系统下拉控制中心快捷磁贴（`TileService`）、以及 Wi-Fi / 蜂窝网络切换自动清理旧连接与 DNS 缓存。
+- **按需诊断与离线 GeoIP**：内置约 230 KB 轻量 CN+Private `Country.mmdb` 实现开箱即用国内直连，设置页支持一键联网更新完整版 GeoIP 数据库，并可按需展开活跃连接与运行日志抽屉排查问题。
+
+---
+
+## 实机界面预览
+
+> 实机与模拟器双主题截图将在核心与 UI 联调验收阶段补充至 `docs/screenshots/` 目录。
+
+| 页面 | 浅色模式 | 深色模式 |
+| --- | --- | --- |
+| 首屏「代理」页（精简模式） | 待补充 | 待补充 |
+| 8 协议「VPN 中心」与编辑器 | 待补充 | 待补充 |
+| 「订阅」管理与扫码页 | 待补充 | 待补充 |
+| 「设置」、分应用代理与诊断抽屉 | 待补充 | 待补充 |
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart TB
+    subgraph UI["Android 原生 UI 层 (Kotlin + Jetpack Compose)"]
+        ProxyUI["代理主页 (精简模式复刻)"]
+        VpnUI["VPN 中心 (8 协议管理与导入)"]
+        SubUI["订阅管理与 CameraX/ZXing 扫码"]
+        SetUI["设置 / 分应用代理 / 连接与日志抽屉"]
+        Tile["Quick Settings 下拉快捷磁贴"]
+    end
+
+    subgraph AndroidSys["Android 系统与状态层"]
+        State["AppStateHolder (StateFlow 单一状态源)"]
+        VpnSvc["MihomoVpnService (VpnService + 实时网速通知)"]
+        Keystore["VaultKeyManager (Android Keystore 密钥封装)"]
+        NetMon["ConnectivityManager 网络切换监听"]
+    end
+
+    subgraph Bridge["JNI 原生桥接层 (C + CGO c-shared)"]
+        KotlinBridge["CoreBridge.kt (JSON-RPC + 异步回调 + protectSocket)"]
+        CShim["core/cmd/androidlib (16KB 页对齐 ELF)"]
+    end
+
+    subgraph GoCore["内嵌 Go 核心层 (libmihomocore.so, -tags with_gvisor,cmfa)"]
+        Router["core/bridge (JSON-RPC 路由器与事件广播)"]
+        CoreMgr["core/proxycore (Mihomo v1.19.34 / TUN FD / 实测网速 / 低内存)"]
+        VPNMod["core/vpn (8 协议构建 / 导入 / 状态追踪 / AES-GCM 密库)"]
+        SubMod["core/subscription (YAML/Base64/URI 解析去重 / 双策略模板)"]
+    end
+
+    ProxyUI --> State
+    VpnUI --> State
+    SubUI --> State
+    SetUI --> State
+    Tile --> VpnSvc
+    State <--> VpnSvc
+    State <--> KotlinBridge
+    VpnSvc <--> KotlinBridge
+    Keystore --> KotlinBridge
+    NetMon --> VpnSvc
+    KotlinBridge <--> CShim
+    CShim <--> Router
+    Router --> CoreMgr
+    Router --> VPNMod
+    Router --> SubMod
+    CoreMgr -- "dialer.DefaultSocketHook -> protect(fd)" --> CShim
+```
+
+---
+
+## 目录结构
+
+| 路径 | 说明 |
+| --- | --- |
+| `AGENTS.md` | 工程规范、核心不变量、模块契约与标准验证流程 |
+| `core/` | 独立 Go Module（`mihomoturbo-phone/core`），包含代理内核、订阅、8 协议 VPN、纯 Go JSON-RPC 与 JNI 入口 |
+| `core/cmd/androidlib/` | Android JNI 共享库编译入口（输出 `libmihomocore.so`） |
+| `android/` | Android Gradle 工程（Gradle 8.11.1 + AGP 8.7.3 + Kotlin 2.1.0 + Jetpack Compose） |
+| `android/app/src/main/assets/geo/` | 内置轻量 CN+Private `Country.mmdb` 离线地理库 |
+| `android/app/src/main/res/` | 应用多分辨率与自适应图标、中文文案、Edge-to-Edge 深浅主题与备份排除规则 |
+| `scripts/build-core.ps1` | 自动定位本机 Android NDK 并交叉编译 16KB 页对齐 `libmihomocore.so` |
+| `scripts/build-apk.ps1` | 串联 Go 单元测试、JNI 核心编译与 Gradle APK 打包并统计体积 |
+
+---
+
+## 开发环境与构建说明
+
+### 前置依赖
+
+| 工具 | 版本建议 | 说明 |
+| --- | --- | --- |
+| **Go** | `1.26+` | 用于单元测试与交叉编译内嵌 Mihomo 核心 |
+| **JDK** | `JDK 21`（Android Studio JBR） | 运行 Gradle 8.11.1 与 Android 构建任务 |
+| **Android SDK** | API `35`（Android 15） | 需包含 `platforms/android-35` 与 `platform-tools` |
+| **Android NDK** | `r27c`（`27.2.12479018`）或更高 27.x/28.x | 需支持 Android 15/16 16KB 内存页对齐链接参数 |
+
+### 1. 运行 Go 核心检查与单元测试
+
+```powershell
+Push-Location .\core
+$env:CGO_ENABLED = "0"
+go vet -tags with_gvisor ./...
+go test -tags with_gvisor -v -count=1 ./...
+Pop-Location
+```
+
+### 2. 编译内嵌 JNI 核心库
+
+```powershell
+# 编译 arm64-v8a（真机发布默认）
+.\scripts\build-core.ps1 -Abi arm64-v8a
+
+# 编译 x86_64（本地模拟器调试）
+.\scripts\build-core.ps1 -Abi x86_64
+
+# 同时编译双架构
+.\scripts\build-core.ps1 -Abi all
+```
+
+编译产物会输出至 `android/app/src/main/jniLibs/<abi>/libmihomocore.so`（不纳入 Git 版本库）。
+
+### 3. 一键打包 APK
+
+```powershell
+# 默认打包 arm64-v8a Release APK（含 R8 裁剪与资源压缩）
+.\scripts\build-apk.ps1
+
+# 打包 x86_64 Debug APK 供本地模拟器安装联调
+.\scripts\build-apk.ps1 -DebugEmulator
+
+# 打包前同时运行 Android 单元测试与 Lint 静态检查
+.\scripts\build-apk.ps1 -RunAndroidChecks
+```
+
+若需使用正式签名密钥打包 Release APK，可通过环境变量传入：`MIHOMO_KEYSTORE_PATH`、`MIHOMO_KEYSTORE_PASSWORD`、`MIHOMO_KEY_ALIAS`、`MIHOMO_KEY_PASSWORD`；未提供时自动回退为本地 debug 签名以便直接安装测试。
+
+---
+
+## 隐私与本地数据说明
+
+- 所有订阅源、分流策略、VPN 档案与被动实测速率均仅保存在本机应用私有目录，不包含任何遥测、统计上报或云端同步。
+- VPN 敏感凭据通过 Android Keystore 保护的主密钥经 AES-256-GCM 加密存储，且应用显式禁用系统云备份（`allowBackup="false"`）。
+- 卸载应用后，所有本地数据、GeoIP 缓存与 VPN 状态目录会随应用私有目录一并清除。
