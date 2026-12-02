@@ -3,7 +3,8 @@
     交叉编译 MihomoTurbo 内嵌 Go 核心为 Android JNI 共享库 (libmihomocore.so)。
 .DESCRIPTION
     自动定位本机 Android NDK Clang 工具链，启用 CGO_ENABLED=1 GOOS=android 与
-    -buildmode=c-shared -tags "with_gvisor,cmfa" -trimpath 及 16KB 页对齐链接标志，
+    -buildmode=c-shared -tags "with_gvisor,cmfa,with_low_memory,no_fake_tcp" -trimpath、
+    Android 重定位压缩 (-Wl,--pack-dyn-relocs=android) 及 16KB 页对齐链接标志，
     输出至 android/app/src/main/jniLibs/<abi>/libmihomocore.so。
 #>
 [CmdletBinding()]
@@ -139,14 +140,14 @@ function Build-CoreForAbi {
         $env:GOARCH = $goArch
         $env:CC = $ccPath
         $env:CXX = $cxxPath
-        # 强制 16KB 内存页对齐以兼容 Android 15/16 设备
-        $env:CGO_LDFLAGS = "-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+        # 强制 16KB 内存页对齐（Android 15/16）并启用 Android 动态重定位压缩（API 23+ 兼容）
+        $env:CGO_LDFLAGS = "-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,--pack-dyn-relocs=android"
 
         Push-Location $coreDir
         try {
             & go build `
                 -buildmode=c-shared `
-                -tags "with_gvisor,cmfa" `
+                -tags "with_gvisor,cmfa,with_low_memory,no_fake_tcp" `
                 -trimpath `
                 "-ldflags=-s -w -buildid= -extldflags=-Wl,-z,max-page-size=16384" `
                 -o $outSo `

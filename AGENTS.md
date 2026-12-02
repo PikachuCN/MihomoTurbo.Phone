@@ -17,7 +17,7 @@
 | Android UI 栈 | Jetpack Compose（BOM `2024.12.01`）+ Material 3 底层原语 + 自定义 1.5dp 矢量图标（严禁 `material-icons-extended`） |
 | 序列化与并发 | `kotlinx-serialization-json 1.7.3`、`kotlinx-coroutines-android 1.9.0` |
 | 扫码组件 | CameraX `1.4.1`（`core`/`camera2`/`lifecycle`/`view`）+ `com.google.zxing:core 3.5.3`（严禁 ML Kit） |
-| 内嵌代理核心 | Go `1.26+`（Module `mihomoturbo-phone/core`）+ `github.com/metacubex/mihomo v1.19.34`（编译标签 `-tags "with_gvisor,cmfa"`） |
+| 内嵌代理核心 | Go `1.26+`（Module `mihomoturbo-phone/core`）+ `github.com/metacubex/mihomo v1.19.34`（编译标签 `-tags "with_gvisor,cmfa,with_low_memory,no_fake_tcp"`） |
 | 交叉编译工具链 | Android NDK r27c（`27.2.12479018`，Clang 18），通过 `-buildmode=c-shared` 输出 `libmihomocore.so` |
 | 跨层通信契约 | 单进程 JNI 桥接（`com.mihomoturbo.phone.core.CoreBridge` <-> `core/cmd/androidlib` -> `core/bridge`），JSON-RPC 命令 + 异步事件回调 + `protectSocket(fd)` |
 | 本地持久化 | Android 私有目录 `filesDir/data/` 原子 JSON、`filesDir/mihomo/` GeoIP 与 VPN 运行态、Android Keystore 加密封装的 AES-256-GCM 密库 |
@@ -39,7 +39,7 @@
 ### 不变量 2：单进程内嵌 JNI 与 Android 15/16 16KB 内存页对齐
 - **单进程低内存架构**：严禁将代理核心拆分至独立 `:core` 进程，避免引入第二个 ART 虚拟机约 25–35 MB 的常驻内存开销与跨进程 FD 传递复杂性。
 - **零回环套接字保护**：`MihomoVpnService` 建立 TUN 接口时必须排除应用自身包名，同时 Go 核心必须将 `dialer.DefaultSocketHook` 绑定至 JNI 回调 `CoreBridge.protectSocket(fd)`，直接调用 `VpnService.protect(fd)` 杜绝出站流量回环。
-- **16KB 页对齐强制要求**：`scripts/build-core.ps1` 编译 `libmihomocore.so` 时必须启用 `-Wl,-z,max-page-size=16384`，且 `android/app/build.gradle.kts` 必须保持 `packaging.jniLibs.useLegacyPackaging = false`，确保共享库满足 Android 15/16 16KB 内存页对齐要求。
+- **16KB 页对齐与重定位压缩**：`scripts/build-core.ps1` 编译 `libmihomocore.so` 时必须启用 `-Wl,-z,max-page-size=16384` 与 `-Wl,--pack-dyn-relocs=android`（兼容 Android 6.0+ / `minSdk 26`，显著缩减动态重定位表体积），且 `android/app/build.gradle.kts` 必须保持 `packaging.jniLibs.useLegacyPackaging = false`，确保共享库满足 Android 15/16 16KB 内存页对齐要求。
 
 ### 不变量 3：纯手动 `select` 防跳 IP 与中文地区识别
 - **严禁自动跳 IP 策略组**：默认 `smart` 分组策略生成的全部代理组必须为 `type: select`（手动选择），包含 `节点选择`、`VPN 出口`、`AI 专用`、`流媒体解锁`、`<中文地区>节点` 等；**绝对禁止生成 `url-test` 等自动切换组**，防止出口 IP 在会话中漂移触发 AI、流媒体或金融风控。
@@ -47,7 +47,7 @@
 - **节点展示清洁化**：解析订阅与构建节点列表时自动剥离节点名中的国旗 Emoji，统一以简洁中文地区名与协议徽章展示。
 
 ### 不变量 4：完整 8 协议 VPN 中心与独立运行能力
-- **全量 8 协议纯 Go 编译**：使用 `-tags "with_gvisor,cmfa"` 编译内嵌 Mihomo 核心，完整支持 **Tailscale、EasyTier、ZeroTier、WireGuard/AmneziaWG、OpenVPN、SSH、MASQUE、TrustTunnel** 全部 8 种 VPN 协议。
+- **全量 8 协议纯 Go 编译**：使用 `-tags "with_gvisor,cmfa,with_low_memory,no_fake_tcp"` 编译内嵌 Mihomo 核心（在不影响任何常用代理与全部 8 协议的前提下降低缓冲内存占用并剔除 Android 免 Root 不可用的 FakeTCP 依赖），完整支持 **Tailscale、EasyTier、ZeroTier、WireGuard/AmneziaWG、OpenVPN、SSH、MASQUE、TrustTunnel** 全部 8 种 VPN 协议。
 - **多形态运行与导入**：支持纯代理模式（`tunFd <= 0`，仅开本地 MixedPort）、全局 TUN 模式（`tunFd > 0`，gVisor 协议栈 + DNS 劫持）、以及无订阅节点的独立 VPN 模式；完整支持 `.conf` / `.ovpn` / YAML 导入、日志实时捕获 Tailscale 授权链接与 ZeroTier 节点 ID、内网 CIDR/域名分流前置与协议自动 DNS。
 
 ### 不变量 5：Android Keystore 硬件密钥与凭据零明文落盘
@@ -56,7 +56,7 @@
 
 ### 不变量 6：轻量化依赖与 APK 体积红线
 - **严控依赖膨胀**：严禁引入 `material-icons-extended`、Google ML Kit、WebView 或重型跨端引擎。
-- **发布版全量裁剪**：Release 构建强制开启 `isMinifyEnabled = true`、`isShrinkResources = true`，默认仅打包 `arm64-v8a`（可通过 `-PabiFilter=...` 覆盖）；Go 核心编译固定使用 `-trimpath` 与 `-ldflags="-s -w"`；`proguard-rules.pro` 必须完整保留 `CoreBridge` JNI 签名与 `@Serializable` 数据模型。
+- **发布版全量裁剪**：Release 构建强制开启 `isMinifyEnabled = true`、`isShrinkResources = true`，默认仅打包 `arm64-v8a`（可通过 `-PabiFilter=...` 覆盖）；Go 核心编译固定使用 `-tags "with_gvisor,cmfa,with_low_memory,no_fake_tcp"`、`-trimpath`、`-ldflags="-s -w"` 与 `-Wl,--pack-dyn-relocs=android`；`proguard-rules.pro` 必须完整保留 `CoreBridge` JNI 签名与 `@Serializable` 数据模型。
 - **轻量内置 GeoIP**：APK 仅内置约 200 KB 的 CN+Private 轻量版 `Country.mmdb`（支持开箱即用 `GEOIP,CN,DIRECT`），完整版数据库由用户在设置页按需联网一键更新或本地导入。
 
 ### 不变量 7：中文 Git 提交规范与构建产物隔离
