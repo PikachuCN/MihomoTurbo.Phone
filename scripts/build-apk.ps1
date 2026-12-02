@@ -36,9 +36,9 @@ function Resolve-JavaHome {
     if (Test-Path (Join-Path $studioJbr "bin\java.exe")) {
         return $studioJbr
     }
-    $javaCmd = Get-Command java.exe -ErrorAction SilentlyContinue
-    if ($javaCmd) {
-        return Split-Path -Parent (Split-Path -Parent $javaCmd.Source)
+    $javaCmd = @(Get-Command java.exe -ErrorAction SilentlyContinue)
+    if ($javaCmd.Count -gt 0) {
+        return Split-Path -Parent (Split-Path -Parent $javaCmd[0].Source)
     }
     throw "未找到 JDK 17/21，请安装 Android Studio 或配置 JAVA_HOME。"
 }

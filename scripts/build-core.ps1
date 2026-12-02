@@ -70,11 +70,11 @@ function Resolve-AndroidNdkDir {
     if ($sdkDir) {
         $ndkParent = Join-Path $sdkDir "ndk"
         if (Test-Path $ndkParent) {
-            $versions = Get-ChildItem -Path $ndkParent -Directory | Where-Object {
+            $versions = @(Get-ChildItem -Path $ndkParent -Directory | Where-Object {
                 Test-Path (Join-Path $_.FullName "toolchains\llvm\prebuilt\windows-x86_64\bin")
             } | Sort-Object -Descending -Property {
                 try { [version]$_.Name } catch { [version]"0.0.0" }
-            }
+            })
             if ($versions.Count -gt 0) {
                 return $versions[0].FullName
             }
@@ -183,14 +183,14 @@ function Build-CoreForAbi {
     # 若 NDK 提供 llvm-readelf，自动校验 ELF LOAD 段 16KB (0x4000) 对齐
     $readelf = Join-Path $ToolchainBin "llvm-readelf.exe"
     if (Test-Path $readelf) {
-        $loadLines = & $readelf -l $outSo 2>$null | Select-String -Pattern '^\s*LOAD\s+'
+        $loadLines = @(& $readelf -l $outSo 2>$null | Select-String -Pattern '^\s*LOAD\s+')
         $has16K = $false
         foreach ($line in $loadLines) {
             if ($line.Line -match '0x4000\s*$') {
                 $has16K = $true
             }
         }
-        if ($has16K) {
+        if ($loadLines.Count -gt 0 -and $has16K) {
             Write-Host "[build-core] ELF 16KB 页对齐校验通过 (Align=0x4000)"
         } else {
             Write-Warning "[build-core] 未在 LOAD 段末尾检测到 0x4000 对齐，请人工复核 llvm-readelf 输出。"
