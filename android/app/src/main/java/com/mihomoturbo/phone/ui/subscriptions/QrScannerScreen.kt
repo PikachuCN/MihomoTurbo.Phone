@@ -6,11 +6,15 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color as AndroidColor
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.Size
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -58,6 +62,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,13 +83,16 @@ import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -120,6 +128,7 @@ fun QrScannerScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val colors = MihomoTheme.colors
     val coroutineScope = rememberCoroutineScope()
     val currentOnCodeScanned by rememberUpdatedState(onCodeScanned)
     val currentOnClose by rememberUpdatedState(onClose)
@@ -133,6 +142,7 @@ fun QrScannerScreen(
                 PackageManager.PERMISSION_GRANTED,
         )
     }
+    SyncQrFullscreenDialogSystemBars(isDark = hasCameraPermission || colors.isDark)
     var permissionRequested by remember { mutableStateOf(false) }
     var torchEnabled by remember { mutableStateOf(false) }
     var hasFlashUnit by remember { mutableStateOf(false) }
@@ -913,5 +923,46 @@ private fun decodeQrFromGalleryUri(context: Context, uri: Uri): String? {
         null
     } finally {
         bitmap.recycle()
+    }
+}
+
+@Composable
+private fun SyncQrFullscreenDialogSystemBars(isDark: Boolean) {
+    val view = LocalView.current
+    if (view.isInEditMode) return
+    SideEffect {
+        val dialogWindow = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+        dialogWindow.setDimAmount(0f)
+        dialogWindow.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        dialogWindow.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        dialogWindow.setBackgroundDrawable(ColorDrawable(AndroidColor.TRANSPARENT))
+        dialogWindow.setLayout(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+        )
+        WindowCompat.setDecorFitsSystemWindows(dialogWindow, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val attrs = dialogWindow.attributes
+            attrs.layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            dialogWindow.attributes = attrs
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            @Suppress("DEPRECATION")
+            dialogWindow.isStatusBarContrastEnforced = false
+            dialogWindow.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            @Suppress("DEPRECATION")
+            dialogWindow.statusBarColor = AndroidColor.TRANSPARENT
+            @Suppress("DEPRECATION")
+            dialogWindow.navigationBarColor = AndroidColor.TRANSPARENT
+        }
+        val controller = WindowCompat.getInsetsController(dialogWindow, view)
+        controller.isAppearanceLightStatusBars = !isDark
+        controller.isAppearanceLightNavigationBars = !isDark
     }
 }

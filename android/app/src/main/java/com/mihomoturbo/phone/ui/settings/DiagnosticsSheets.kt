@@ -3,6 +3,10 @@ package com.mihomoturbo.phone.ui.settings
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Color as AndroidColor
+import android.graphics.drawable.ColorDrawable
+import android.os.Build
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -31,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,11 +44,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
 import com.mihomoturbo.phone.core.ProxyConnectionItem
 import com.mihomoturbo.phone.core.ProxyLogEntry
 import com.mihomoturbo.phone.data.AppStateHolder
@@ -79,6 +87,7 @@ fun ActiveConnectionsSheet(
     var searchQuery by remember { mutableStateOf("") }
     var paused by remember { mutableStateOf(false) }
 
+    SyncSettingsFullscreenDialogSystemBars(isDark = colors.isDark)
     BackHandler(onBack = onDismiss)
 
     LaunchedEffect(uiState.status.running, paused) {
@@ -418,6 +427,7 @@ fun RuntimeLogsSheet(
     var paused by remember { mutableStateOf(false) }
     var frozenLogs by remember { mutableStateOf<List<ProxyLogEntry>>(emptyList()) }
 
+    SyncSettingsFullscreenDialogSystemBars(isDark = colors.isDark)
     BackHandler(onBack = onDismiss)
 
     LaunchedEffect(Unit) {
@@ -676,4 +686,45 @@ private fun formatLogClock(timestamp: String): String {
         return clean.substring(tIdx + 1, tIdx + 9)
     }
     return clean.takeLast(8)
+}
+
+@Composable
+internal fun SyncSettingsFullscreenDialogSystemBars(isDark: Boolean) {
+    val view = LocalView.current
+    if (view.isInEditMode) return
+    SideEffect {
+        val dialogWindow = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+        dialogWindow.setDimAmount(0f)
+        dialogWindow.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        dialogWindow.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        dialogWindow.setBackgroundDrawable(ColorDrawable(AndroidColor.TRANSPARENT))
+        dialogWindow.setLayout(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+        )
+        WindowCompat.setDecorFitsSystemWindows(dialogWindow, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val attrs = dialogWindow.attributes
+            attrs.layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            dialogWindow.attributes = attrs
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            @Suppress("DEPRECATION")
+            dialogWindow.isStatusBarContrastEnforced = false
+            dialogWindow.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            @Suppress("DEPRECATION")
+            dialogWindow.statusBarColor = AndroidColor.TRANSPARENT
+            @Suppress("DEPRECATION")
+            dialogWindow.navigationBarColor = AndroidColor.TRANSPARENT
+        }
+        val controller = WindowCompat.getInsetsController(dialogWindow, view)
+        controller.isAppearanceLightStatusBars = !isDark
+        controller.isAppearanceLightNavigationBars = !isDark
+    }
 }

@@ -111,6 +111,8 @@ fun PerAppProxyScreen(
     val colors = MihomoTheme.colors
     val iconPx = with(LocalDensity.current) { 36.dp.roundToPx().coerceIn(48, 144) }
 
+    SyncSettingsFullscreenDialogSystemBars(isDark = colors.isDark)
+
     val selfPackage = remember(context) { context.packageName.ifBlank { SELF_PACKAGE_NAME } }
     val normalizedInitialMode = remember(initialMode) { normalizePerAppMode(initialMode) }
     val sanitizedInitialPackages = remember(initialPackages, selfPackage) {
