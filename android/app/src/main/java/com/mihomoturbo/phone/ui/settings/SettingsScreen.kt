@@ -101,9 +101,9 @@ private val LogLevelOptions = listOf(
 fun SettingsScreen(
     uiState: AppUiState,
     stateHolder: AppStateHolder,
+    modifier: Modifier = Modifier,
     initialOpenPerApp: Boolean = false,
     onConsumedInitialPerApp: () -> Unit = {},
-    modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val colors = MihomoTheme.colors

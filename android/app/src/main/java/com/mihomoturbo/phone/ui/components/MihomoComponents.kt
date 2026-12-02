@@ -57,6 +57,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mihomoturbo.phone.ui.icons.MihomoIcons
@@ -842,7 +843,7 @@ fun MihomoSwitch(
         animationSpec = tween(durationMillis = 150),
         label = "switchBorder",
     )
-    val thumbOffset by animateDpAsState(
+    val thumbOffsetState = animateDpAsState(
         targetValue = if (checked) 18.dp else 2.dp,
         animationSpec = tween(durationMillis = 150),
         label = "switchThumb",
@@ -868,7 +869,7 @@ fun MihomoSwitch(
     ) {
         Box(
             modifier = Modifier
-                .offset(x = thumbOffset)
+                .offset { IntOffset(thumbOffsetState.value.roundToPx(), 0) }
                 .size(16.dp)
                 .clip(CircleShape)
                 .background(if (checked) Color.White else colors.cardBg),

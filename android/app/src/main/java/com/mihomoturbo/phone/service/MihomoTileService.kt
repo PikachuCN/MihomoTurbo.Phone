@@ -9,6 +9,8 @@ import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import androidx.core.service.quicksettings.PendingIntentActivityWrapper
+import androidx.core.service.quicksettings.TileServiceCompat
 import com.mihomoturbo.phone.MihomoApplication
 import com.mihomoturbo.phone.R
 import com.mihomoturbo.phone.VpnPermissionActivity
@@ -97,18 +99,14 @@ class MihomoTileService : TileService() {
         val intent = Intent(this, VpnPermissionActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val pendingIntent = PendingIntent.getActivity(
-                this,
-                REQUEST_TILE_VPN_PERMISSION,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            startActivityAndCollapse(pendingIntent)
-        } else {
-            @Suppress("DEPRECATION")
-            startActivityAndCollapse(intent)
-        }
+        val wrapper = PendingIntentActivityWrapper(
+            this,
+            REQUEST_TILE_VPN_PERMISSION,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT,
+            false,
+        )
+        TileServiceCompat.startActivityAndCollapse(this, wrapper)
     }
 
     private fun updateTileView(state: AppUiState) {
