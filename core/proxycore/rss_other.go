@@ -10,3 +10,8 @@ func GetProcessRSSBytes() uint64 {
 	runtime.ReadMemStats(&ms)
 	return ms.Sys
 }
+
+// GetProcessPSSBytes returns GetProcessRSSBytes on non-Linux hosts where procfs PSS is unavailable.
+func GetProcessPSSBytes() uint64 {
+	return GetProcessRSSBytes()
+}

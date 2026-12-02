@@ -16,6 +16,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
@@ -25,6 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import com.mihomoturbo.phone.core.MobileAppearanceConfig
 
 /**
  * Linear / Apple 风格的克制中性色板与语义微底色 Token。
@@ -62,6 +64,8 @@ data class MihomoColors(
     val violetBorder: Color,
     val modalSurface: Color,
     val modalBackdrop: Color,
+    val barBg: Color = cardBg,
+    val cardSpecularBorder: Color = border,
 )
 
 val LightMihomoColors = MihomoColors(
@@ -95,6 +99,8 @@ val LightMihomoColors = MihomoColors(
     violetBorder = Color(0xFF7C3AED).copy(alpha = 0.28f),
     modalSurface = Color(0xFFFFFFFF),
     modalBackdrop = Color(0xFF09090B).copy(alpha = 0.35f),
+    barBg = Color(0xFFFFFFFF),
+    cardSpecularBorder = Color(0xFF18181B).copy(alpha = 0.09f),
 )
 
 val DarkMihomoColors = MihomoColors(
@@ -128,9 +134,15 @@ val DarkMihomoColors = MihomoColors(
     violetBorder = Color(0xFFA78BFA).copy(alpha = 0.34f),
     modalSurface = Color(0xFF141418),
     modalBackdrop = Color(0xFF000000).copy(alpha = 0.56f),
+    barBg = Color(0xFF111114),
+    cardSpecularBorder = Color(0xFFFFFFFF).copy(alpha = 0.08f),
 )
 
 val LocalMihomoColors = staticCompositionLocalOf { LightMihomoColors }
+
+val LocalMihomoAppearance = staticCompositionLocalOf {
+    resolveMihomoAppearance(isDark = false, appearance = MobileAppearanceConfig())
+}
 
 /**
  * 等宽数字（Tabular Figures）排版特性常量，用于速率、延迟、端口、内存等动态数值。
@@ -238,6 +250,11 @@ object MihomoTheme {
         @Composable
         @ReadOnlyComposable
         get() = LocalMihomoColors.current
+
+    val appearance: MihomoResolvedAppearance
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalMihomoAppearance.current
 }
 
 /**
@@ -327,17 +344,25 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 
 /**
  * MihomoTurbo 全局主题入口。
- * 支持 "system" / "light" / "dark"，自动同步状态栏与导航栏图标深浅反色。
+ * 支持 "system" / "light" / "dark" 与内置光学皮肤配置，自动同步状态栏与导航栏图标深浅反色。
  */
 @Composable
 fun MihomoTheme(
     themeMode: String = "system",
+    appearance: MobileAppearanceConfig = MobileAppearanceConfig(),
     content: @Composable () -> Unit,
 ) {
     val systemDark = isSystemInDarkTheme()
     val isDark = resolveDarkTheme(themeMode, systemDark)
-    val mihomoColors = if (isDark) DarkMihomoColors else LightMihomoColors
-    val colorScheme = mihomoColors.toMaterialColorScheme()
+    val resolvedAppearance = remember(isDark, appearance) {
+        resolveMihomoAppearance(isDark = isDark, appearance = appearance)
+    }
+    val mihomoColors = remember(isDark, appearance) {
+        resolveMihomoColors(isDark = isDark, appearance = appearance)
+    }
+    val colorScheme = remember(mihomoColors) {
+        mihomoColors.toMaterialColorScheme()
+    }
 
     val view = LocalView.current
     if (!view.isInEditMode) {
@@ -349,7 +374,10 @@ fun MihomoTheme(
         }
     }
 
-    CompositionLocalProvider(LocalMihomoColors provides mihomoColors) {
+    CompositionLocalProvider(
+        LocalMihomoColors provides mihomoColors,
+        LocalMihomoAppearance provides resolvedAppearance,
+    ) {
         MaterialTheme(
             colorScheme = colorScheme,
             typography = MihomoTypography,

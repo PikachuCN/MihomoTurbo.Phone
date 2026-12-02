@@ -50,6 +50,8 @@ class CoreModelsTest {
               "lastError": "",
               "memoryStats": {
                 "processRssBytes": 41943040,
+                "processPssBytes": 26214400,
+                "goRuntimeBytes": 18874368,
                 "goHeapAllocBytes": 12582912,
                 "goHeapInuseBytes": 16777216,
                 "goHeapSysBytes": 25165824,
@@ -85,9 +87,50 @@ class CoreModelsTest {
         assertEquals(4, status.vpnRuleCount)
         assertEquals(18, status.activeConnections)
         assertEquals(41943040L, status.memoryStats.processRssBytes)
+        assertEquals(26214400L, status.memoryStats.processPssBytes)
+        assertEquals(18874368L, status.memoryStats.goRuntimeBytes)
         assertEquals(64, status.memoryStats.memoryLimitMb)
         assertEquals("proxy_started", status.memoryStats.lastTrimReason)
         assertEquals(5242880L, status.memoryStats.freedBytesEstimate)
+    }
+
+    @Test
+    fun memoryStatsAndTrafficSample_decodeGoRuntimeAndPssFieldsWithBackwardCompat() {
+        val legacyStatsJson = """{"processRssBytes":52428800,"goHeapInuseBytes":14680064}"""
+        val legacyStats = CoreJson.decodeFromString(MemoryStats.serializer(), legacyStatsJson)
+        assertEquals(52428800L, legacyStats.processRssBytes)
+        assertEquals(0L, legacyStats.processPssBytes)
+        assertEquals(0L, legacyStats.goRuntimeBytes)
+        assertEquals(14680064L, legacyStats.goHeapInuseBytes)
+
+        val fullStats = MemoryStats(
+            processRssBytes = 157286400L,
+            processPssBytes = 58720256L,
+            goRuntimeBytes = 23068672L,
+            goHeapInuseBytes = 16777216L,
+            memoryLimitMb = 64,
+        )
+        val encodedStats = CoreJson.encodeToString(MemoryStats.serializer(), fullStats)
+        val decodedStats = CoreJson.decodeFromString(MemoryStats.serializer(), encodedStats)
+        assertEquals(157286400L, decodedStats.processRssBytes)
+        assertEquals(58720256L, decodedStats.processPssBytes)
+        assertEquals(23068672L, decodedStats.goRuntimeBytes)
+
+        val legacySampleJson = """{"upBps":100,"downBps":200,"memoryRssBytes":31457280}"""
+        val legacySample = CoreJson.decodeFromString(ProxyTrafficSample.serializer(), legacySampleJson)
+        assertEquals(31457280L, legacySample.memoryRssBytes)
+        assertEquals(0L, legacySample.memoryGoBytes)
+        assertEquals(0L, legacySample.memoryPssBytes)
+
+        val fullSampleJson = """{"timestamp":"2026-12-02T10:00:02Z","upBps":512,"downBps":8192,"memoryRssBytes":140000000,"memoryGoBytes":20971520,"memoryPssBytes":52428800}"""
+        val fullSample = CoreJson.decodeFromString(ProxyTrafficSample.serializer(), fullSampleJson)
+        assertEquals(140000000L, fullSample.memoryRssBytes)
+        assertEquals(20971520L, fullSample.memoryGoBytes)
+        assertEquals(52428800L, fullSample.memoryPssBytes)
+
+        val reEncodedSample = CoreJson.encodeToString(ProxyTrafficSample.serializer(), fullSample)
+        val roundTripSample = CoreJson.decodeFromString(ProxyTrafficSample.serializer(), reEncodedSample)
+        assertEquals(fullSample, roundTripSample)
     }
 
     @Test
@@ -137,6 +180,50 @@ class CoreModelsTest {
         val roundTrip = CoreJson.decodeFromString(MobileConfig.serializer(), reEncoded)
         assertEquals(listOf("com.example.a", "com.example.b"), roundTrip.perAppPackages)
         assertEquals("香港 01", roundTrip.selectedNodes["节点选择"])
+        assertEquals(MobileAppearanceConfig(), roundTrip.appearance)
+    }
+
+    @Test
+    fun mobileAppearanceConfig_handlesLegacyMissingFieldExplicitZeroesAndRoundTrip() {
+        // 1. 旧版 MobileConfig JSON 缺少 appearance 或为 null 时应安全回退默认值
+        val legacyWithNullAppearance = """
+            {
+              "mode": "rule",
+              "themeMode": "light",
+              "appearance": null
+            }
+        """.trimIndent()
+        val decodedLegacy = CoreJson.decodeFromString(MobileConfig.serializer(), legacyWithNullAppearance)
+        assertEquals(MobileAppearanceConfig(), decodedLegacy.appearance)
+        assertEquals("default", decodedLegacy.appearance.activeSkinId)
+        assertEquals("glass", decodedLegacy.appearance.surfaceMaterial)
+        assertEquals("balanced", decodedLegacy.appearance.glassPreset)
+        assertEquals(34, decodedLegacy.appearance.scrimOpacity)
+        assertEquals(52, decodedLegacy.appearance.glassTransparency)
+        assertEquals(12, decodedLegacy.appearance.cardRadiusDp)
+
+        // 2. 显式 0 滑块值完整保留与往返编解码
+        val customAppearance = MobileAppearanceConfig(
+            activeSkinId = "aurora-glass",
+            surfaceMaterial = "mica",
+            glassPreset = "custom",
+            scrimOpacity = 0,
+            glassTransparency = 0,
+            cardRadiusDp = 16,
+        )
+        val encoded = CoreJson.encodeToString(
+            MobileConfig.serializer(),
+            MobileConfig(themeMode = "dark", appearance = customAppearance),
+        )
+        val jsonObj = CoreJson.parseToJsonElement(encoded).jsonObject
+        val appearanceObj = jsonObj["appearance"]?.jsonObject
+        assertNotNull(appearanceObj)
+        assertEquals("0", appearanceObj!!["scrimOpacity"].toString())
+        assertEquals("0", appearanceObj["glassTransparency"].toString())
+
+        val decoded = CoreJson.decodeFromString(MobileConfig.serializer(), encoded)
+        assertEquals("dark", decoded.themeMode)
+        assertEquals(customAppearance, decoded.appearance)
     }
 
     @Test
@@ -237,6 +324,198 @@ class CoreModelsTest {
     }
 
     @Test
+    fun vpnStaticRoutesAndPushedState_roundTripAndLegacyDefaultsMatchGoContract() {
+        // 1. 旧版 JSON 缺少新增字段时，默认开启项（bypassFakeIp / acceptPushedRoutes / acceptPushedDns）与 routeMode 应安全回退
+        val legacyRoutingJson = """
+            {
+              "intranetCidrs": ["10.0.0.0/8"],
+              "intranetDomains": ["corp.local"],
+              "intranetDns": ["10.0.0.53"],
+              "autoProtocolDns": false,
+              "includeInVpnGroup": true,
+              "bypassFakeIp": null,
+              "acceptPushedRoutes": null,
+              "acceptPushedDns": null,
+              "staticRoutes": null
+            }
+        """.trimIndent()
+
+        val legacyRouting = CoreJson.decodeFromString(VPNRoutingConfig.serializer(), legacyRoutingJson)
+        assertEquals(listOf("10.0.0.0/8"), legacyRouting.intranetCidrs)
+        assertTrue(legacyRouting.staticRoutes.isEmpty())
+        assertEquals("split", legacyRouting.routeMode)
+        assertFalse(legacyRouting.resolveRoutes)
+        assertTrue(legacyRouting.bypassFakeIp)
+        assertTrue(legacyRouting.acceptPushedRoutes)
+        assertTrue(legacyRouting.acceptPushedDns)
+        assertEquals("", legacyRouting.ipVersion)
+
+        // 2. 完整新字段序列化与反序列化（包含显式 false 与静态路由备注）
+        val fullRouting = VPNRoutingConfig(
+            intranetCidrs = listOf("10.20.0.0/16"),
+            staticRoutes = listOf(
+                VPNStaticRoute(cidr = "10.20.0.0/16", action = "vpn", enabled = true, note = "公司内网"),
+                VPNStaticRoute(cidr = "192.168.1.0/24", action = "direct", enabled = true, note = "家庭局域网直连"),
+                VPNStaticRoute(cidr = "172.20.0.0/16", action = "vpn", enabled = false, note = "临时停用"),
+            ),
+            intranetDomains = listOf("corp.local"),
+            intranetDns = listOf("10.20.0.53"),
+            routeMode = "private",
+            resolveRoutes = true,
+            bypassFakeIp = false,
+            acceptPushedRoutes = false,
+            acceptPushedDns = false,
+            autoProtocolDns = false,
+            includeInVpnGroup = true,
+            dialerProxy = "节点选择",
+            ipVersion = "ipv4-prefer",
+        )
+        val encodedRouting = CoreJson.encodeToString(VPNRoutingConfig.serializer(), fullRouting)
+        val decodedRouting = CoreJson.decodeFromString(VPNRoutingConfig.serializer(), encodedRouting)
+        assertEquals(fullRouting, decodedRouting)
+
+        // 3. VPNProfileSummary（含 cachedPush、routingConflicts 与 runtime 推送遥测）
+        val summaryJson = """
+            {
+              "id": "vpn-ovpn-1",
+              "name": "公司 OpenVPN",
+              "protocol": "openvpn",
+              "enabled": true,
+              "endpointSummary": "vpn.corp.example:1194 (UDP)",
+              "routing": {
+                "intranetCidrs": ["10.20.0.0/16"],
+                "staticRoutes": [
+                  {"cidr": "10.20.0.0/16", "action": "vpn", "enabled": true, "note": "办公网"}
+                ],
+                "intranetDomains": ["corp.local"],
+                "intranetDns": [],
+                "routeMode": "split",
+                "resolveRoutes": false,
+                "bypassFakeIp": true,
+                "acceptPushedRoutes": true,
+                "acceptPushedDns": true,
+                "autoProtocolDns": false,
+                "includeInVpnGroup": true,
+                "ipVersion": "ipv4"
+              },
+              "cachedPush": {
+                "assignedIps": ["10.8.0.6/24"],
+                "routes": ["172.20.0.0/16", "192.168.50.0/24"],
+                "dns": ["172.20.0.53"],
+                "redirectGateway": true,
+                "updatedAt": "2026-12-02T11:00:00Z"
+              },
+              "routingConflicts": ["网段 172.20.0.0/16 与隧道「备选 WG」存在重叠"],
+              "runtime": {
+                "state": "connected",
+                "assignedIps": ["10.8.0.6/24"],
+                "pushedRoutes": ["172.20.0.0/16", "192.168.50.0/24"],
+                "pushedDns": ["172.20.0.53"],
+                "pushedRedirectGateway": true,
+                "lastMessage": "OpenVPN 握手成功"
+              }
+            }
+        """.trimIndent()
+        val summary = CoreJson.decodeFromString(VPNProfileSummary.serializer(), summaryJson)
+        assertEquals("vpn-ovpn-1", summary.id)
+        assertEquals("ipv4", summary.routing.ipVersion)
+        assertEquals(1, summary.routing.staticRoutes.size)
+        assertEquals("办公网", summary.routing.staticRoutes.first().note)
+        assertNotNull(summary.cachedPush)
+        assertEquals(listOf("10.8.0.6/24"), summary.cachedPush!!.assignedIps)
+        assertEquals(listOf("172.20.0.0/16", "192.168.50.0/24"), summary.cachedPush!!.routes)
+        assertEquals(listOf("172.20.0.53"), summary.cachedPush!!.dns)
+        assertTrue(summary.cachedPush!!.redirectGateway)
+        assertEquals(1, summary.routingConflicts.size)
+        assertEquals(listOf("172.20.0.0/16", "192.168.50.0/24"), summary.runtime.pushedRoutes)
+        assertTrue(summary.runtime.pushedRedirectGateway)
+
+        // 4. VPNYAMLPreview（含 fakeIpFilter 与 conflicts）
+        val previewJson = """
+            {
+              "proxyYaml": "name: VPN-OVPN\ntype: openvpn\nip-version: ipv4",
+              "rules": ["IP-CIDR,192.168.1.0/24,DIRECT,no-resolve", "IP-CIDR,172.20.0.0/16,VPN-OVPN,no-resolve"],
+              "fakeIpFilter": ["+.corp.local"],
+              "dnsNameservers": {"+.corp.local": "172.20.0.53"},
+              "conflicts": ["与另一条隧道网段重叠"],
+              "valid": true
+            }
+        """.trimIndent()
+        val preview = CoreJson.decodeFromString(VPNYAMLPreview.serializer(), previewJson)
+        assertTrue(preview.valid)
+        assertEquals(listOf("+.corp.local"), preview.fakeIpFilter)
+        assertEquals(listOf("与另一条隧道网段重叠"), preview.conflicts)
+
+        // 5. 新增 RPC 常量与请求/响应编解码
+        assertEquals("sync_vpn_pushed_routes", RpcMethods.SYNC_VPN_PUSHED_ROUTES)
+        assertEquals("promote_vpn_pushed_routes", RpcMethods.PROMOTE_VPN_PUSHED_ROUTES)
+
+        val syncEnvelopeJson = """
+            {
+              "ok": true,
+              "data": {
+                "profileId": "vpn-ovpn-1",
+                "pushed": {
+                  "assignedIps": ["10.8.0.6/24"],
+                  "routes": ["172.20.0.0/16"],
+                  "dns": ["172.20.0.53"],
+                  "redirectGateway": false,
+                  "updatedAt": "2026-12-02T11:05:00Z"
+                },
+                "changed": true,
+                "reloaded": true,
+                "detail": {
+                  "profile": {
+                    "id": "vpn-ovpn-1",
+                    "name": "公司 OpenVPN",
+                    "protocol": "openvpn",
+                    "cachedPush": {
+                      "routes": ["172.20.0.0/16"]
+                    }
+                  },
+                  "secretMask": {},
+                  "runtime": {"state": "connected"}
+                },
+                "message": "已拉取 1 条推送路由并自动生效"
+              }
+            }
+        """.trimIndent()
+        val syncResult = decodeRpcEnvelope<SyncVPNPushedRoutesResult>(syncEnvelopeJson).getOrThrow()
+        assertEquals("vpn-ovpn-1", syncResult.profileId)
+        assertTrue(syncResult.changed)
+        assertTrue(syncResult.reloaded)
+        assertEquals(listOf("172.20.0.0/16"), syncResult.pushed.routes)
+        assertEquals(listOf("172.20.0.0/16"), syncResult.detail.profile.cachedPush?.routes)
+
+        val promoteReq = PromoteVPNPushedRoutesRequest(id = "vpn-ovpn-1", includeDns = false)
+        val promoteReqJson = CoreJson.encodeToString(PromoteVPNPushedRoutesRequest.serializer(), promoteReq)
+        val promoteReqDecoded = CoreJson.decodeFromString(PromoteVPNPushedRoutesRequest.serializer(), promoteReqJson)
+        assertEquals("vpn-ovpn-1", promoteReqDecoded.id)
+        assertFalse(promoteReqDecoded.includeDns)
+
+        val promoteEnvelopeJson = """
+            {
+              "ok": true,
+              "data": {
+                "profileId": "vpn-ovpn-1",
+                "addedRoutes": 2,
+                "addedDns": 1,
+                "detail": {
+                  "profile": {"id": "vpn-ovpn-1", "name": "公司 OpenVPN", "protocol": "openvpn"},
+                  "secretMask": {},
+                  "runtime": {"state": "connected"}
+                },
+                "message": "已固化 2 条静态路由与 1 个内网 DNS"
+              }
+            }
+        """.trimIndent()
+        val promoteResult = decodeRpcEnvelope<PromoteVPNPushedRoutesResult>(promoteEnvelopeJson).getOrThrow()
+        assertEquals("vpn-ovpn-1", promoteResult.profileId)
+        assertEquals(2, promoteResult.addedRoutes)
+        assertEquals(1, promoteResult.addedDns)
+    }
+
+    @Test
     fun proxyGroupView_decodesItemsAndRealSpeedFields() {
         val goJson = """
             {
@@ -315,10 +594,14 @@ class CoreModelsTest {
 
         val trafficEvent = parseCoreEvent(
             CoreEventTypes.PROXY_TRAFFIC,
-            """{"timestamp":"2026-12-02T10:00:01Z","upBps":1024,"downBps":20480,"activeConnections":5,"memoryRssBytes":31457280}""",
+            """{"timestamp":"2026-12-02T10:00:01Z","upBps":1024,"downBps":20480,"activeConnections":5,"memoryRssBytes":31457280,"memoryGoBytes":18874368,"memoryPssBytes":25165824}""",
         )
         assertTrue(trafficEvent is CoreEvent.ProxyTraffic)
-        assertEquals(20480L, (trafficEvent as CoreEvent.ProxyTraffic).sample.downBps)
+        val trafficSample = (trafficEvent as CoreEvent.ProxyTraffic).sample
+        assertEquals(20480L, trafficSample.downBps)
+        assertEquals(31457280L, trafficSample.memoryRssBytes)
+        assertEquals(18874368L, trafficSample.memoryGoBytes)
+        assertEquals(25165824L, trafficSample.memoryPssBytes)
 
         val logsEvent = parseCoreEvent(
             CoreEventTypes.PROXY_LOGS,

@@ -69,6 +69,7 @@ import com.mihomoturbo.phone.ui.components.SemanticTone
 import com.mihomoturbo.phone.ui.components.formatBytes
 import com.mihomoturbo.phone.ui.components.resolveColors
 import com.mihomoturbo.phone.ui.icons.MihomoIcons
+import com.mihomoturbo.phone.ui.theme.MihomoSkinBackdrop
 import com.mihomoturbo.phone.ui.theme.MihomoTextStyles
 import com.mihomoturbo.phone.ui.theme.MihomoTheme
 import kotlinx.coroutines.delay
@@ -115,143 +116,150 @@ fun ActiveConnectionsSheet(
         }
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(colors.rootBg)
-            .statusBarsPadding()
-            .navigationBarsPadding(),
-    ) {
-        // 顶栏
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            MihomoIconButton(
-                icon = MihomoIcons.ChevronLeft,
-                contentDescription = "返回",
-                onClick = onDismiss,
-                size = 34.dp,
-            )
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "活跃连接",
-                    color = colors.textPrimary,
-                    style = MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                    text = if (paused) "已暂停自动刷新" else "每 2 秒自动同步",
-                    color = colors.textMuted,
-                    fontSize = 11.sp,
-                )
-            }
-
-            MihomoIconButton(
-                icon = if (paused) MihomoIcons.Play else MihomoIcons.Pause,
-                contentDescription = if (paused) "恢复自动刷新" else "暂停自动刷新",
-                onClick = { paused = !paused },
-                tone = if (paused) SemanticTone.Amber else SemanticTone.Neutral,
-                active = paused,
-                size = 32.dp,
-            )
-
-            MihomoIconButton(
-                icon = MihomoIcons.RefreshCw,
-                contentDescription = "立即刷新连接",
-                onClick = { stateHolder.refreshConnections() },
-                size = 32.dp,
-            )
-
-            MihomoButton(
-                text = "全部断开",
-                onClick = { stateHolder.closeAllConnections() },
-                variant = MihomoButtonVariant.Danger,
-                enabled = snapshot.connections.isNotEmpty(),
-                compact = true,
-            )
-        }
-
-        MihomoHairlineDivider()
-
+    MihomoSkinBackdrop(modifier = modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .fillMaxSize()
+                .navigationBarsPadding(),
         ) {
-            // 累计流量与连接总数概览卡
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                ConnectionMetricCard(
-                    label = "活跃连接",
-                    value = snapshot.activeCount.toString(),
-                    modifier = Modifier.weight(1f),
-                )
-                ConnectionMetricCard(
-                    label = "累计下载",
-                    value = formatBytes(snapshot.downloadTotal),
-                    modifier = Modifier.weight(1f),
-                )
-                ConnectionMetricCard(
-                    label = "累计上传",
-                    value = formatBytes(snapshot.uploadTotal),
-                    modifier = Modifier.weight(1f),
-                )
-            }
-
-            MihomoSearchBar(
-                query = searchQuery,
-                onQueryChange = { searchQuery = it },
-                placeholder = "按域名、目标 IP、命中规则或代理链筛选...",
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-
-        if (filteredConnections.isEmpty()) {
-            Box(
+            // 顶栏
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .padding(horizontal = 16.dp),
-                contentAlignment = Alignment.TopCenter,
+                    .background(colors.barBg)
+                    .statusBarsPadding(),
             ) {
-                MihomoEmptyState(
-                    title = if (!uiState.status.running) "代理内核未运行" else "暂无活跃连接",
-                    description = if (!uiState.status.running) {
-                        "启动代理后将在此展示通过内核转发的实时 TCP / UDP 连接"
-                    } else if (searchQuery.isNotBlank()) {
-                        "没有匹配当前关键词的活跃连接"
-                    } else {
-                        "当前没有正在传输的网络连接"
-                    },
-                    icon = MihomoIcons.Activity,
-                )
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                items(
-                    items = filteredConnections,
-                    key = { it.id.ifBlank { "${it.host}:${it.dstPort}:${it.start}" } },
-                ) { conn ->
-                    ConnectionRowCard(
-                        item = conn,
-                        onClose = { stateHolder.closeConnection(conn.id) },
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    MihomoIconButton(
+                        icon = MihomoIcons.ChevronLeft,
+                        contentDescription = "返回",
+                        onClick = onDismiss,
+                        size = 34.dp,
+                    )
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "活跃连接",
+                            color = colors.textPrimary,
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Text(
+                            text = if (paused) "已暂停自动刷新" else "每 2 秒自动同步",
+                            color = colors.textMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+
+                    MihomoIconButton(
+                        icon = if (paused) MihomoIcons.Play else MihomoIcons.Pause,
+                        contentDescription = if (paused) "恢复自动刷新" else "暂停自动刷新",
+                        onClick = { paused = !paused },
+                        tone = if (paused) SemanticTone.Amber else SemanticTone.Neutral,
+                        active = paused,
+                        size = 32.dp,
+                    )
+
+                    MihomoIconButton(
+                        icon = MihomoIcons.RefreshCw,
+                        contentDescription = "立即刷新连接",
+                        onClick = { stateHolder.refreshConnections() },
+                        size = 32.dp,
+                    )
+
+                    MihomoButton(
+                        text = "全部断开",
+                        onClick = { stateHolder.closeAllConnections() },
+                        variant = MihomoButtonVariant.Danger,
+                        enabled = snapshot.connections.isNotEmpty(),
+                        compact = true,
                     )
                 }
-                item(key = "conn_bottom_spacer") {
-                    Spacer(modifier = Modifier.height(12.dp))
+
+                MihomoHairlineDivider()
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // 累计流量与连接总数概览卡
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ConnectionMetricCard(
+                        label = "活跃连接",
+                        value = snapshot.activeCount.toString(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    ConnectionMetricCard(
+                        label = "累计下载",
+                        value = formatBytes(snapshot.downloadTotal),
+                        modifier = Modifier.weight(1f),
+                    )
+                    ConnectionMetricCard(
+                        label = "累计上传",
+                        value = formatBytes(snapshot.uploadTotal),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                MihomoSearchBar(
+                    query = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    placeholder = "按域名、目标 IP、命中规则或代理链筛选...",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            if (filteredConnections.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 16.dp),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    MihomoEmptyState(
+                        title = if (!uiState.status.running) "代理内核未运行" else "暂无活跃连接",
+                        description = if (!uiState.status.running) {
+                            "启动代理后将在此展示通过内核转发的实时 TCP / UDP 连接"
+                        } else if (searchQuery.isNotBlank()) {
+                            "没有匹配当前关键词的活跃连接"
+                        } else {
+                            "当前没有正在传输的网络连接"
+                        },
+                        icon = MihomoIcons.Activity,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(
+                        items = filteredConnections,
+                        key = { it.id.ifBlank { "${it.host}:${it.dstPort}:${it.start}" } },
+                    ) { conn ->
+                        ConnectionRowCard(
+                            item = conn,
+                            onClose = { stateHolder.closeConnection(conn.id) },
+                        )
+                    }
+                    item(key = "conn_bottom_spacer") {
+                        Spacer(modifier = Modifier.height(12.dp))
+                    }
                 }
             }
         }
@@ -265,9 +273,10 @@ private fun ConnectionMetricCard(
     modifier: Modifier = Modifier,
 ) {
     val colors = MihomoTheme.colors
+    val cardRadius = (MihomoTheme.appearance.cardCornerRadius - 2.dp).coerceAtLeast(6.dp)
     MihomoSurfaceCard(
         modifier = modifier,
-        cornerRadius = 10.dp,
+        cornerRadius = cardRadius,
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
     ) {
         Text(
@@ -309,9 +318,10 @@ private fun ConnectionRowCard(
         "DIRECT"
     }
 
+    val cardRadius = (MihomoTheme.appearance.cardCornerRadius - 2.dp).coerceAtLeast(6.dp)
     MihomoSurfaceCard(
         modifier = Modifier.fillMaxWidth(),
-        cornerRadius = 10.dp,
+        cornerRadius = cardRadius,
         contentPadding = PaddingValues(10.dp),
     ) {
         Row(
@@ -452,178 +462,186 @@ fun RuntimeLogsSheet(
         }
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(colors.rootBg)
-            .statusBarsPadding()
-            .navigationBarsPadding(),
-    ) {
-        // 顶栏
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            MihomoIconButton(
-                icon = MihomoIcons.ChevronLeft,
-                contentDescription = "返回",
-                onClick = onDismiss,
-                size = 34.dp,
-            )
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "运行日志",
-                    color = colors.textPrimary,
-                    style = MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                    text = "已显示 ${filteredLogs.size} / ${activeSourceLogs.size} 条",
-                    color = colors.textMuted,
-                    style = MihomoTextStyles.tabularSmall,
-                )
-            }
-
-            MihomoIconButton(
-                icon = if (paused) MihomoIcons.Play else MihomoIcons.Pause,
-                contentDescription = if (paused) "恢复实时滚动" else "暂停实时滚动",
-                onClick = {
-                    if (!paused) {
-                        frozenLogs = uiState.logs
-                        paused = true
-                    } else {
-                        paused = false
-                    }
-                },
-                tone = if (paused) SemanticTone.Amber else SemanticTone.Neutral,
-                active = paused,
-                size = 32.dp,
-            )
-
-            MihomoIconButton(
-                icon = MihomoIcons.Copy,
-                contentDescription = "复制日志",
-                onClick = {
-                    if (filteredLogs.isEmpty()) {
-                        stateHolder.showToast("当前没有可复制的日志", isError = true)
-                    } else {
-                        val content = filteredLogs.joinToString("\n") { entry ->
-                            "[${formatLogClock(entry.timestamp)}] [${entry.level.uppercase()}] ${entry.payload}"
-                        }
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("MihomoTurbo 运行日志", content))
-                        stateHolder.showToast("已复制 ${filteredLogs.size} 条日志")
-                    }
-                },
-                size = 32.dp,
-            )
-
-            MihomoIconButton(
-                icon = MihomoIcons.Trash2,
-                contentDescription = "清空日志",
-                onClick = {
-                    frozenLogs = emptyList()
-                    stateHolder.clearLogs()
-                },
-                tone = SemanticTone.Rose,
-                size = 32.dp,
-            )
-        }
-
-        MihomoHairlineDivider()
-
+    MihomoSkinBackdrop(modifier = modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .fillMaxSize()
+                .navigationBarsPadding(),
         ) {
-            // 级别筛选胶囊行
-            Row(
+            // 顶栏
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    .background(colors.barBg)
+                    .statusBarsPadding(),
             ) {
-                LogLevelFilterOptions.forEach { opt ->
-                    val active = selectedLevel == opt.key
-                    val toneColors = opt.tone.resolveColors()
-                    val shape = RoundedCornerShape(8.dp)
-                    Box(
-                        modifier = Modifier
-                            .clip(shape)
-                            .background(if (active) toneColors.background else colors.cardBg, shape)
-                            .border(1.dp, if (active) toneColors.border else colors.border, shape)
-                            .clickable(role = Role.Tab) { selectedLevel = opt.key }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    MihomoIconButton(
+                        icon = MihomoIcons.ChevronLeft,
+                        contentDescription = "返回",
+                        onClick = onDismiss,
+                        size = 34.dp,
+                    )
+
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = opt.label,
-                            color = if (active) toneColors.foreground else colors.textSecondary,
-                            fontSize = 11.5.sp,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            text = "运行日志",
+                            color = colors.textPrimary,
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Text(
+                            text = "已显示 ${filteredLogs.size} / ${activeSourceLogs.size} 条",
+                            color = colors.textMuted,
+                            style = MihomoTextStyles.tabularSmall,
                         )
                     }
+
+                    MihomoIconButton(
+                        icon = if (paused) MihomoIcons.Play else MihomoIcons.Pause,
+                        contentDescription = if (paused) "恢复实时滚动" else "暂停实时滚动",
+                        onClick = {
+                            if (!paused) {
+                                frozenLogs = uiState.logs
+                                paused = true
+                            } else {
+                                paused = false
+                            }
+                        },
+                        tone = if (paused) SemanticTone.Amber else SemanticTone.Neutral,
+                        active = paused,
+                        size = 32.dp,
+                    )
+
+                    MihomoIconButton(
+                        icon = MihomoIcons.Copy,
+                        contentDescription = "复制日志",
+                        onClick = {
+                            if (filteredLogs.isEmpty()) {
+                                stateHolder.showToast("当前没有可复制的日志", isError = true)
+                            } else {
+                                val content = filteredLogs.joinToString("\n") { entry ->
+                                    "[${formatLogClock(entry.timestamp)}] [${entry.level.uppercase()}] ${entry.payload}"
+                                }
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("MihomoTurbo 运行日志", content))
+                                stateHolder.showToast("已复制 ${filteredLogs.size} 条日志")
+                            }
+                        },
+                        size = 32.dp,
+                    )
+
+                    MihomoIconButton(
+                        icon = MihomoIcons.Trash2,
+                        contentDescription = "清空日志",
+                        onClick = {
+                            frozenLogs = emptyList()
+                            stateHolder.clearLogs()
+                        },
+                        tone = SemanticTone.Rose,
+                        size = 32.dp,
+                    )
+                }
+
+                MihomoHairlineDivider()
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                // 级别筛选胶囊行
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    LogLevelFilterOptions.forEach { opt ->
+                        val active = selectedLevel == opt.key
+                        val toneColors = opt.tone.resolveColors()
+                        val shape = RoundedCornerShape(8.dp)
+                        Box(
+                            modifier = Modifier
+                                .clip(shape)
+                                .background(colors.cardBg, shape)
+                                .then(if (active) Modifier.background(toneColors.background, shape) else Modifier)
+                                .border(1.dp, if (active) toneColors.border else colors.cardSpecularBorder, shape)
+                                .clickable(role = Role.Tab) { selectedLevel = opt.key }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = opt.label,
+                                color = if (active) toneColors.foreground else colors.textSecondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+
+                MihomoSearchBar(
+                    query = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    placeholder = "按关键词过滤日志内容...",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (paused) {
+                    MihomoInlineBanner(
+                        text = "已暂停实时刷新与自动滚动，点击右上角播放图标恢复",
+                        tone = SemanticTone.Amber,
+                        icon = MihomoIcons.Pause,
+                    )
                 }
             }
 
-            MihomoSearchBar(
-                query = searchQuery,
-                onQueryChange = { searchQuery = it },
-                placeholder = "按关键词过滤日志内容...",
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            if (paused) {
-                MihomoInlineBanner(
-                    text = "已暂停实时刷新与自动滚动，点击右上角播放图标恢复",
-                    tone = SemanticTone.Amber,
-                    icon = MihomoIcons.Pause,
-                )
-            }
-        }
-
-        if (filteredLogs.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(horizontal = 16.dp),
-                contentAlignment = Alignment.TopCenter,
-            ) {
-                MihomoEmptyState(
-                    title = "暂无日志记录",
-                    description = if (searchQuery.isNotBlank() || selectedLevel != "all") {
-                        "当前筛选条件下没有匹配的日志"
-                    } else {
-                        "内核启动或 VPN 握手时产生的运行日志将实时显示在此"
-                    },
-                    icon = MihomoIcons.Terminal,
-                )
-            }
-        } else {
-            MihomoSurfaceCard(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = 12.dp),
-                contentPadding = PaddingValues(0.dp),
-            ) {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(vertical = 4.dp),
+            if (filteredLogs.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 16.dp),
+                    contentAlignment = Alignment.TopCenter,
                 ) {
-                    items(
-                        items = filteredLogs,
-                        key = { entry -> "${entry.id}_${entry.timestamp}" },
-                    ) { entry ->
-                        LogEntryRow(entry = entry)
-                        MihomoHairlineDivider()
+                    MihomoEmptyState(
+                        title = "暂无日志记录",
+                        description = if (searchQuery.isNotBlank() || selectedLevel != "all") {
+                            "当前筛选条件下没有匹配的日志"
+                        } else {
+                            "内核启动或 VPN 握手时产生的运行日志将实时显示在此"
+                        },
+                        icon = MihomoIcons.Terminal,
+                    )
+                }
+            } else {
+                MihomoSurfaceCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 12.dp),
+                    contentPadding = PaddingValues(0.dp),
+                ) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 4.dp),
+                    ) {
+                        items(
+                            items = filteredLogs,
+                            key = { entry -> "${entry.id}_${entry.timestamp}" },
+                        ) { entry ->
+                            LogEntryRow(entry = entry)
+                            MihomoHairlineDivider()
+                        }
                     }
                 }
             }

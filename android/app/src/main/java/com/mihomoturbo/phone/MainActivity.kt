@@ -14,6 +14,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,18 +22,24 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -45,6 +52,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -60,13 +70,14 @@ import com.mihomoturbo.phone.ui.components.MihomoHairlineDivider
 import com.mihomoturbo.phone.ui.components.MihomoIconButton
 import com.mihomoturbo.phone.ui.components.MihomoToastBanner
 import com.mihomoturbo.phone.ui.components.SemanticTone
+import com.mihomoturbo.phone.ui.components.formatBytes
 import com.mihomoturbo.phone.ui.components.formatMemoryBytes
 import com.mihomoturbo.phone.ui.components.formatSpeedBps
-import com.mihomoturbo.phone.ui.components.resolveColors
 import com.mihomoturbo.phone.ui.icons.MihomoIcons
 import com.mihomoturbo.phone.ui.proxy.ProxyScreen
 import com.mihomoturbo.phone.ui.settings.SettingsScreen
 import com.mihomoturbo.phone.ui.subscriptions.SubscriptionsScreen
+import com.mihomoturbo.phone.ui.theme.MihomoSkinBackdrop
 import com.mihomoturbo.phone.ui.theme.MihomoTextStyles
 import com.mihomoturbo.phone.ui.theme.MihomoTheme
 import com.mihomoturbo.phone.ui.vpn.VpnCenterScreen
@@ -115,7 +126,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            MihomoTheme(themeMode = uiState.config.themeMode) {
+            MihomoTheme(
+                themeMode = uiState.config.themeMode,
+                appearance = uiState.config.appearance,
+            ) {
                 MihomoMainShell(
                     uiState = uiState,
                     stateHolder = stateHolder,
@@ -169,7 +183,6 @@ private fun MihomoMainShell(
         runCatching { MainTab.valueOf(selectedTabName) }.getOrDefault(MainTab.PROXY)
     }
     var requestedProxyGroup by rememberSaveable { mutableStateOf<String?>(null) }
-    var openPerAppFlag by rememberSaveable { mutableStateOf(false) }
 
     val enabledVpnCount = remember(uiState.vpns) { uiState.vpns.count { it.enabled } }
     val vpnAuthNeeded = remember(uiState.vpns) {
@@ -195,134 +208,168 @@ private fun MihomoMainShell(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.rootBg),
-    ) {
-        // 1. 顶部共享简洁栏（48dp + 状态栏安全内边距）
-        MihomoTopBar(
-            selectedTab = selectedTab,
-            running = uiState.status.running,
-            starting = uiState.status.starting,
-            enabledVpnCount = enabledVpnCount,
-            vpnAuthNeeded = vpnAuthNeeded,
-            onToggleTheme = {
-                val nextMode = if (colors.isDark) "light" else "dark"
-                stateHolder.setThemeMode(nextMode)
-            },
-            onOpenVpnTab = {
-                selectedTabName = MainTab.VPN.name
-            },
-        )
-
-        // 2. 主内容区 + 悬浮轻提示
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
+    MihomoSkinBackdrop(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
         ) {
-            when (selectedTab) {
-                MainTab.PROXY -> {
-                    ProxyScreen(
-                        uiState = uiState,
-                        stateHolder = stateHolder,
-                        requestedGroupName = requestedProxyGroup,
-                        onConsumedRequestedGroup = { requestedProxyGroup = null },
-                        onRequestVpnPermission = onRequestVpnPermission,
-                        onOpenPerApp = {
-                            openPerAppFlag = true
-                            selectedTabName = MainTab.SETTINGS.name
-                        },
-                        onOpenSubscriptions = {
-                            selectedTabName = MainTab.SUBSCRIPTIONS.name
-                        },
-                        onOpenVpnCenter = {
-                            selectedTabName = MainTab.VPN.name
-                        },
-                    )
-                }
-
-                MainTab.VPN -> {
-                    VpnCenterScreen(
-                        uiState = uiState,
-                        stateHolder = stateHolder,
-                        onOpenVpnGroup = {
-                            requestedProxyGroup = "VPN 出口"
-                            selectedTabName = MainTab.PROXY.name
-                        },
-                    )
-                }
-
-                MainTab.SUBSCRIPTIONS -> {
-                    SubscriptionsScreen(
-                        uiState = uiState,
-                        stateHolder = stateHolder,
-                    )
-                }
-
-                MainTab.SETTINGS -> {
-                    SettingsScreen(
-                        uiState = uiState,
-                        stateHolder = stateHolder,
-                        initialOpenPerApp = openPerAppFlag,
-                        onConsumedInitialPerApp = { openPerAppFlag = false },
-                    )
-                }
+            // 1. 顶部共享简洁栏（48dp + 状态栏安全内边距）
+            val activeModeMeta = remember(uiState.status.mode, uiState.config.mode) {
+                resolveTopBarProxyMode(uiState.status.mode, uiState.config.mode)
             }
-
-            androidx.compose.animation.AnimatedVisibility(
-                visible = activeToast != null,
-                enter = fadeIn() + slideInVertically { it / 2 },
-                exit = fadeOut() + slideOutVertically { it / 2 },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-            ) {
-                if (activeToast != null) {
-                    MihomoToastBanner(
-                        message = activeToast.message,
-                        tone = if (activeToast.isError) SemanticTone.Rose else SemanticTone.Emerald,
-                        modifier = Modifier.clickable {
-                            stateHolder.dismissToast(activeToast.id)
-                        },
-                    )
-                }
-            }
-        }
-
-        // 3. 底部紧凑实时遥测条（首屏代理页紧贴底栏上方，复刻精简模式状态条）
-        if (selectedTab == MainTab.PROXY) {
-            ProxyTelemetryBar(
+            MihomoTopBar(
                 running = uiState.status.running,
-                upBps = uiState.latestTraffic.upBps,
-                downBps = uiState.latestTraffic.downBps,
-                rssBytes = uiState.latestTraffic.memoryRssBytes
-                    .takeIf { it > 0L }
-                    ?: uiState.status.memoryStats.processRssBytes,
-                onOptimizeMemory = { stateHolder.optimizeMemory("manual") },
+                starting = uiState.status.starting,
+                modeMeta = activeModeMeta,
+                enabledVpnCount = enabledVpnCount,
+                vpnAuthNeeded = vpnAuthNeeded,
+                onSelectMode = { mode -> stateHolder.setMode(mode) },
+                onToggleTheme = {
+                    val nextMode = if (colors.isDark) "light" else "dark"
+                    stateHolder.setThemeMode(nextMode)
+                },
+                onOpenVpnTab = {
+                    selectedTabName = MainTab.VPN.name
+                },
+            )
+
+            // 2. 主内容区 + 悬浮轻提示
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                when (selectedTab) {
+                    MainTab.PROXY -> {
+                        ProxyScreen(
+                            uiState = uiState,
+                            stateHolder = stateHolder,
+                            requestedGroupName = requestedProxyGroup,
+                            onConsumedRequestedGroup = { requestedProxyGroup = null },
+                            onRequestVpnPermission = onRequestVpnPermission,
+                            onOpenSubscriptions = { selectedTabName = MainTab.SUBSCRIPTIONS.name },
+                            onOpenVpnCenter = { selectedTabName = MainTab.VPN.name },
+                        )
+                    }
+
+                    MainTab.VPN -> {
+                        VpnCenterScreen(
+                            uiState = uiState,
+                            stateHolder = stateHolder,
+                            onOpenVpnGroup = {
+                                requestedProxyGroup = "VPN 出口"
+                                selectedTabName = MainTab.PROXY.name
+                            },
+                        )
+                    }
+
+                    MainTab.SUBSCRIPTIONS -> {
+                        SubscriptionsScreen(
+                            uiState = uiState,
+                            stateHolder = stateHolder,
+                        )
+                    }
+
+                    MainTab.SETTINGS -> {
+                        SettingsScreen(
+                            uiState = uiState,
+                            stateHolder = stateHolder,
+                            onRequestVpnPermission = onRequestVpnPermission,
+                        )
+                    }
+                }
+
+                val toastBottomPadding = if (selectedTab == MainTab.PROXY) 70.dp else 10.dp
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = activeToast != null,
+                    enter = fadeIn() + slideInVertically { it / 2 },
+                    exit = fadeOut() + slideOutVertically { it / 2 },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = toastBottomPadding),
+                ) {
+                    if (activeToast != null) {
+                        MihomoToastBanner(
+                            message = activeToast.message,
+                            tone = if (activeToast.isError) SemanticTone.Rose else SemanticTone.Emerald,
+                            modifier = Modifier.clickable {
+                                stateHolder.dismissToast(activeToast.id)
+                            },
+                        )
+                    }
+                }
+            }
+
+            // 3. 底部紧凑实时遥测条（首屏代理页紧贴底栏上方，展示实时速率与 Go 内核内存）
+            if (selectedTab == MainTab.PROXY) {
+                val goMemoryBytes = uiState.latestTraffic.memoryGoBytes.takeIf { it > 0L }
+                    ?: uiState.status.memoryStats.goRuntimeBytes.takeIf { it > 0L }
+                    ?: uiState.status.memoryStats.goHeapInuseBytes.takeIf { it > 0L }
+                    ?: uiState.latestTraffic.memoryPssBytes.takeIf { it > 0L }
+                    ?: uiState.status.memoryStats.processPssBytes.takeIf { it > 0L }
+                    ?: uiState.latestTraffic.memoryRssBytes.takeIf { it > 0L }
+                    ?: uiState.status.memoryStats.processRssBytes
+                ProxyTelemetryBar(
+                    running = uiState.status.running,
+                    upBps = uiState.latestTraffic.upBps,
+                    downBps = uiState.latestTraffic.downBps,
+                    upTotalBytes = uiState.latestTraffic.upTotal,
+                    downTotalBytes = uiState.latestTraffic.downTotal,
+                    memoryBytes = goMemoryBytes,
+                    onOptimizeMemory = { stateHolder.optimizeMemory("manual") },
+                )
+            }
+
+            // 4. 极简 4 标签底部导航栏
+            MihomoBottomNavBar(
+                selectedTab = selectedTab,
+                enabledVpnCount = enabledVpnCount,
+                vpnAuthNeeded = vpnAuthNeeded,
+                vpnHasError = vpnHasError,
+                subscriptionCount = uiState.subscriptions.size,
+                onSelectTab = { tab -> selectedTabName = tab.name },
             )
         }
-
-        // 4. 极简 4 标签底部导航栏
-        MihomoBottomNavBar(
-            selectedTab = selectedTab,
-            enabledVpnCount = enabledVpnCount,
-            vpnAuthNeeded = vpnAuthNeeded,
-            vpnHasError = vpnHasError,
-            subscriptionCount = uiState.subscriptions.size,
-            onSelectTab = { tab -> selectedTabName = tab.name },
-        )
     }
+}
+
+internal data class TopBarModeMeta(
+    val value: String,
+    val label: String,
+    val tone: SemanticTone,
+)
+
+internal val TOP_BAR_PROXY_MODES = listOf(
+    TopBarModeMeta("rule", "规则", SemanticTone.Accent),
+    TopBarModeMeta("global", "全局", SemanticTone.Amber),
+    TopBarModeMeta("direct", "直连", SemanticTone.Emerald),
+)
+
+internal fun resolveTopBarProxyMode(statusMode: String, configMode: String): TopBarModeMeta {
+    val norm = statusMode.ifBlank { configMode }.trim().lowercase()
+    return TOP_BAR_PROXY_MODES.firstOrNull { it.value == norm } ?: TOP_BAR_PROXY_MODES.first()
+}
+
+internal fun formatSessionTrafficSummary(
+    running: Boolean,
+    upTotalBytes: Long,
+    downTotalBytes: Long,
+): String {
+    if (!running) return "本次累计 0 B"
+    val safeUp = upTotalBytes.coerceAtLeast(0L)
+    val safeDown = downTotalBytes.coerceAtLeast(0L)
+    val total = safeUp + safeDown
+    if (total <= 0L) return "本次累计 0 B"
+    return "本次累计 ${formatBytes(total)} · ↑ ${formatBytes(safeUp)} · ↓ ${formatBytes(safeDown)}"
 }
 
 @Composable
 private fun MihomoTopBar(
-    selectedTab: MainTab,
     running: Boolean,
     starting: Boolean,
+    modeMeta: TopBarModeMeta,
     enabledVpnCount: Int,
     vpnAuthNeeded: Boolean,
+    onSelectMode: (String) -> Unit,
     onToggleTheme: () -> Unit,
     onOpenVpnTab: () -> Unit,
 ) {
@@ -332,12 +379,12 @@ private fun MihomoTopBar(
         running -> colors.emerald
         else -> colors.accent
     }
-    val modeBadgeText = if (selectedTab == MainTab.PROXY) "精简" else selectedTab.label
+    var modeMenuExpanded by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(colors.cardBg)
+            .background(colors.barBg)
             .statusBarsPadding(),
     ) {
         Row(
@@ -346,7 +393,7 @@ private fun MihomoTopBar(
                 .height(48.dp)
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -365,12 +412,63 @@ private fun MihomoTopBar(
                 overflow = TextOverflow.Ellipsis,
             )
 
-            MihomoBadge(
-                text = modeBadgeText,
-                tone = SemanticTone.Accent,
-            )
-
             Spacer(modifier = Modifier.weight(1f))
+
+            Box {
+                MihomoBadge(
+                    text = modeMeta.label,
+                    tone = modeMeta.tone,
+                    modifier = Modifier.clickable(
+                        role = Role.Button,
+                        onClick = { modeMenuExpanded = true },
+                    ),
+                )
+
+                DropdownMenu(
+                    expanded = modeMenuExpanded,
+                    onDismissRequest = { modeMenuExpanded = false },
+                    shape = RoundedCornerShape(10.dp),
+                    containerColor = colors.modalSurface,
+                    tonalElevation = 0.dp,
+                    shadowElevation = 6.dp,
+                    border = BorderStroke(1.dp, colors.border),
+                ) {
+                    TOP_BAR_PROXY_MODES.forEach { option ->
+                        val selected = option.value == modeMeta.value
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = option.label,
+                                    color = if (selected) colors.accent else colors.textPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                )
+                            },
+                            trailingIcon = if (selected) {
+                                {
+                                    Icon(
+                                        imageVector = MihomoIcons.Check,
+                                        contentDescription = "当前模式",
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(36.dp),
+                            onClick = {
+                                modeMenuExpanded = false
+                                if (!selected) {
+                                    onSelectMode(option.value)
+                                }
+                            },
+                        )
+                    }
+                }
+            }
 
             if (vpnAuthNeeded) {
                 MihomoBadge(
@@ -406,68 +504,87 @@ private fun ProxyTelemetryBar(
     running: Boolean,
     upBps: Long,
     downBps: Long,
-    rssBytes: Long,
+    upTotalBytes: Long,
+    downTotalBytes: Long,
+    memoryBytes: Long,
     onOptimizeMemory: () -> Unit,
 ) {
     val colors = MihomoTheme.colors
     val upText = formatSpeedBps(if (running) upBps else 0L)
     val downText = formatSpeedBps(if (running) downBps else 0L)
-    val memText = formatMemoryBytes(rssBytes)
+    val sessionTotalText = formatSessionTrafficSummary(running, upTotalBytes, downTotalBytes)
+    val memText = formatMemoryBytes(memoryBytes)
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(colors.cardBg),
+            .background(colors.barBg),
     ) {
         MihomoHairlineDivider()
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(34.dp)
+                .height(44.dp)
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Icon(
-                    imageVector = MihomoIcons.ArrowUp,
-                    contentDescription = "上行速率",
-                    tint = colors.emerald,
-                    modifier = Modifier.size(12.dp),
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = MihomoIcons.ArrowUp,
+                            contentDescription = "上行速率",
+                            tint = colors.emerald,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = upText,
+                            color = colors.textSecondary,
+                            style = MihomoTextStyles.tabularSmall.copy(fontSize = 11.5.sp),
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(12.dp))
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = MihomoIcons.ArrowDown,
+                            contentDescription = "下行速率",
+                            tint = colors.accent,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = downText,
+                            color = colors.textSecondary,
+                            style = MihomoTextStyles.tabularSmall.copy(fontSize = 11.5.sp),
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+
                 Text(
-                    text = upText,
-                    color = colors.textSecondary,
-                    style = MihomoTextStyles.tabularSmall.copy(fontSize = 11.5.sp),
+                    text = sessionTotalText,
+                    color = colors.textMuted,
+                    style = MihomoTextStyles.tabularSmall.copy(fontSize = 10.sp, lineHeight = 12.sp),
                     maxLines = 1,
-                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-
-            Spacer(modifier = Modifier.width(12.dp))
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Icon(
-                    imageVector = MihomoIcons.ArrowDown,
-                    contentDescription = "下行速率",
-                    tint = colors.accent,
-                    modifier = Modifier.size(12.dp),
-                )
-                Text(
-                    text = downText,
-                    color = colors.textSecondary,
-                    style = MihomoTextStyles.tabularSmall.copy(fontSize = 11.5.sp),
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
-
-            Spacer(modifier = Modifier.weight(1f))
 
             val memShape = RoundedCornerShape(6.dp)
             Row(
@@ -483,7 +600,7 @@ private fun ProxyTelemetryBar(
             ) {
                 Icon(
                     imageVector = MihomoIcons.Cpu,
-                    contentDescription = "点击释放内存",
+                    contentDescription = "Go 内核内存，点击释放",
                     tint = colors.textMuted,
                     modifier = Modifier.size(12.dp),
                 )
@@ -513,7 +630,7 @@ private fun MihomoBottomNavBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(colors.cardBg),
+            .background(colors.barBg),
     ) {
         MihomoHairlineDivider()
         Row(
@@ -528,8 +645,8 @@ private fun MihomoBottomNavBar(
             MainTab.entries.forEach { tab ->
                 val selected = tab == selectedTab
                 val badgeText: String? = when (tab) {
-                    MainTab.VPN -> if (enabledVpnCount > 0) enabledVpnCount.toString() else null
-                    MainTab.SUBSCRIPTIONS -> if (subscriptionCount > 0) subscriptionCount.toString() else null
+                    MainTab.VPN -> formatNavBadgeCount(enabledVpnCount)
+                    MainTab.SUBSCRIPTIONS -> formatNavBadgeCount(subscriptionCount)
                     else -> null
                 }
                 val badgeTone: SemanticTone = when (tab) {
@@ -557,6 +674,12 @@ private fun MihomoBottomNavBar(
     }
 }
 
+private fun formatNavBadgeCount(count: Int): String? = when {
+    count <= 0 -> null
+    count > 99 -> "99+"
+    else -> count.toString()
+}
+
 @Composable
 private fun BottomNavItem(
     tab: MainTab,
@@ -569,13 +692,38 @@ private fun BottomNavItem(
 ) {
     val colors = MihomoTheme.colors
     val tint = if (selected) colors.accent else colors.textMuted
-    val pillBg = if (selected) colors.accentBg else colors.cardBg
+    val pillBg = if (selected) colors.accentBg else Color.Transparent
     val interactionSource = remember { MutableInteractionSource() }
+
+    val barBase = colors.barBg.copy(alpha = 1f)
+    val (badgeBg, badgeFg) = when (badgeTone) {
+        SemanticTone.Amber -> {
+            val fg = if (colors.amber.luminance() > 0.27f) Color(0xFF09090B) else Color.White
+            colors.amber to fg
+        }
+        SemanticTone.Rose -> {
+            val fg = if (colors.rose.luminance() > 0.27f) Color(0xFF09090B) else Color.White
+            colors.rose to fg
+        }
+        SemanticTone.Violet -> {
+            val accentRef = if (selected) colors.accent else colors.violet
+            val bg = lerp(barBase, accentRef, if (colors.isDark) 0.34f else 0.16f)
+            bg to accentRef
+        }
+        else -> {
+            if (selected) {
+                val bg = lerp(barBase, colors.accent, if (colors.isDark) 0.32f else 0.16f)
+                bg to colors.accent
+            } else {
+                val bg = lerp(barBase, colors.textMuted, if (colors.isDark) 0.28f else 0.14f)
+                bg to colors.textSecondary
+            }
+        }
+    }
 
     Column(
         modifier = modifier
-            .height(48.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .height(52.dp)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -587,51 +735,66 @@ private fun BottomNavItem(
     ) {
         Box(
             modifier = Modifier
-                .height(26.dp)
-                .clip(RoundedCornerShape(7.dp))
-                .background(pillBg)
-                .padding(horizontal = 12.dp),
+                .width(50.dp)
+                .height(26.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Icon(
-                    imageVector = tab.icon,
-                    contentDescription = tab.label,
-                    tint = tint,
-                    modifier = Modifier.size(18.dp),
-                )
-                if (badgeText != null) {
-                    val toneColors = badgeTone.resolveColors()
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(toneColors.background)
-                            .border(1.dp, toneColors.border, RoundedCornerShape(4.dp))
-                            .padding(horizontal = 4.dp, vertical = 0.5.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = badgeText,
-                            color = toneColors.foreground,
-                            style = MihomoTextStyles.tabularSmall.copy(
-                                fontSize = 9.5.sp,
-                                lineHeight = 11.sp,
-                            ),
-                            maxLines = 1,
-                        )
-                    }
-                } else if (showAlertDot) {
-                    val toneColors = badgeTone.resolveColors()
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(toneColors.foreground),
+            // 选中态底胶囊：固定居中尺寸，不随角标偏移
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(pillBg),
+            )
+
+            // 严格居中的 18dp 图标
+            Icon(
+                imageVector = tab.icon,
+                contentDescription = tab.label,
+                tint = tint,
+                modifier = Modifier.size(18.dp),
+            )
+
+            // 锚定于居中图标右上角向右自然伸展的微角标，避免窄盒夹紧与裁切
+            if (badgeText != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .offset(x = 28.dp, y = (-2).dp)
+                        .wrapContentSize(align = Alignment.TopStart, unbounded = true)
+                        .defaultMinSize(minWidth = 14.dp, minHeight = 14.dp)
+                        .clip(CircleShape)
+                        .background(badgeBg, CircleShape)
+                        .border(1.5.dp, barBase, CircleShape)
+                        .padding(
+                            horizontal = if (badgeText.length > 1) 4.dp else 1.5.dp,
+                            vertical = 1.dp,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = badgeText,
+                        color = badgeFg,
+                        style = MihomoTextStyles.tabularSmall.copy(
+                            fontSize = 8.5.sp,
+                            lineHeight = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
+            } else if (showAlertDot) {
+                val dotColor = if (badgeTone == SemanticTone.Rose) colors.rose else colors.amber
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .offset(x = 30.dp, y = 1.dp)
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(dotColor, CircleShape)
+                        .border(1.5.dp, barBase, CircleShape),
+                )
             }
         }
 

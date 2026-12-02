@@ -39,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -96,9 +97,11 @@ fun VpnCenterScreen(
 
     var editorOpen by remember { mutableStateOf(false) }
     var editorProtocol by remember { mutableStateOf(VpnProtocolId.Tailscale) }
+    var editorInitialTab by remember { mutableStateOf(VpnEditorTab.Connection) }
     var editingDetail by remember { mutableStateOf<VPNProfileDetail?>(null) }
     var initialImportResult by remember { mutableStateOf<VPNImportResult?>(null) }
     var loadingEditId by remember { mutableStateOf<String?>(null) }
+    var loadingEditTab by remember { mutableStateOf<VpnEditorTab?>(null) }
 
     var deleteConfirmTarget by remember { mutableStateOf<VPNProfileSummary?>(null) }
     var pendingFileImportKind by remember { mutableStateOf<VpnImportKind>(VpnImportKind.WireGuard) }
@@ -124,6 +127,7 @@ fun VpnCenterScreen(
                     editingDetail = null
                     initialImportResult = imported
                     editorProtocol = VpnMeta.normalizeProtocol(imported.input.protocol)
+                    editorInitialTab = VpnEditorTab.Connection
                     editorOpen = true
                 },
                 onFailure = { err ->
@@ -137,7 +141,12 @@ fun VpnCenterScreen(
     val enabledCount = remember(vpns) { vpns.count { it.enabled } }
     val totalRuleCount = remember(vpns, uiState.status.vpnRuleCount) {
         val calc = vpns.filter { it.enabled }.sumOf { p ->
-            if (p.ruleCount > 0) p.ruleCount else p.routing.intranetCidrs.size + p.routing.intranetDomains.size
+            if (p.ruleCount > 0) {
+                p.ruleCount
+            } else {
+                val routeCount = VpnMeta.effectiveStaticRoutes(p.routing).count { it.enabled }
+                routeCount + p.routing.intranetDomains.size
+            }
         }
         maxOf(calc, uiState.status.vpnRuleCount)
     }
@@ -155,7 +164,9 @@ fun VpnCenterScreen(
                 p.endpointSummary.lowercase().contains(q) ||
                 p.note.lowercase().contains(q) ||
                 p.routing.intranetCidrs.any { it.lowercase().contains(q) } ||
-                p.routing.intranetDomains.any { it.lowercase().contains(q) }
+                p.routing.staticRoutes.any { it.cidr.lowercase().contains(q) || it.note.lowercase().contains(q) } ||
+                p.routing.intranetDomains.any { it.lowercase().contains(q) } ||
+                p.cachedPush?.routes.orEmpty().any { it.lowercase().contains(q) }
         }
     }
 
@@ -173,20 +184,24 @@ fun VpnCenterScreen(
         editingDetail = null
         initialImportResult = null
         editorProtocol = proto
+        editorInitialTab = VpnEditorTab.Connection
         editorOpen = true
     }
 
-    fun openEditEditor(profileId: String) {
+    fun openEditEditor(profileId: String, tab: VpnEditorTab = VpnEditorTab.Connection) {
         if (loadingEditId != null) return
         scope.launch {
             loadingEditId = profileId
+            loadingEditTab = tab
             val res = stateHolder.getVpnDetail(profileId)
             loadingEditId = null
+            loadingEditTab = null
             res.fold(
                 onSuccess = { detail ->
                     editingDetail = detail
                     initialImportResult = null
                     editorProtocol = VpnMeta.normalizeProtocol(detail.profile.protocol)
+                    editorInitialTab = tab
                     editorOpen = true
                 },
                 onFailure = { err ->
@@ -197,9 +212,7 @@ fun VpnCenterScreen(
     }
 
     LazyColumn(
-        modifier = modifier
-            .fillMaxSize()
-            .background(colors.rootBg),
+        modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -415,10 +428,16 @@ fun VpnCenterScreen(
                 VpnProfileCard(
                     profile = profile,
                     probing = profile.id in uiState.probingVpnIds,
-                    loadingEdit = loadingEditId == profile.id,
+                    syncingPush = profile.id in uiState.syncingPushedVpnIds,
+                    loadingRouting = loadingEditId == profile.id && loadingEditTab == VpnEditorTab.Routing,
+                    loadingEdit = loadingEditId == profile.id && loadingEditTab == VpnEditorTab.Connection,
                     onToggle = { enabled -> stateHolder.toggleVpn(profile.id, enabled) },
                     onProbe = { stateHolder.probeVpn(profile.id) },
-                    onEdit = { openEditEditor(profile.id) },
+                    onSyncPush = { stateHolder.syncVpnPushedRoutes(profile.id) },
+                    onPromoteRoutes = { stateHolder.promoteVpnPushedRoutes(profile.id, includeDns = false) },
+                    onOpenRouting = { openEditEditor(profile.id, VpnEditorTab.Routing) },
+                    onOpenDiagnostics = { openEditEditor(profile.id, VpnEditorTab.Diagnostics) },
+                    onEdit = { openEditEditor(profile.id, VpnEditorTab.Connection) },
                     onDelete = { deleteConfirmTarget = profile },
                     onOpenAuthUrl = { url ->
                         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
@@ -511,6 +530,7 @@ fun VpnCenterScreen(
                                     editingDetail = null
                                     initialImportResult = imported
                                     editorProtocol = VpnMeta.normalizeProtocol(imported.input.protocol)
+                                    editorInitialTab = VpnEditorTab.Connection
                                     editorOpen = true
                                 },
                                 onFailure = { err ->
@@ -594,6 +614,7 @@ fun VpnCenterScreen(
                 stateHolder = stateHolder,
                 onSaved = { editorOpen = false },
                 onDismiss = { editorOpen = false },
+                initialTab = editorInitialTab,
             )
         }
     }
@@ -603,22 +624,49 @@ fun VpnCenterScreen(
 private fun VpnProfileCard(
     profile: VPNProfileSummary,
     probing: Boolean,
+    syncingPush: Boolean,
+    loadingRouting: Boolean,
     loadingEdit: Boolean,
     onToggle: (Boolean) -> Unit,
     onProbe: () -> Unit,
+    onSyncPush: () -> Unit,
+    onPromoteRoutes: () -> Unit,
+    onOpenRouting: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onOpenAuthUrl: (String) -> Unit,
     onCopyText: (label: String, text: String) -> Unit,
 ) {
     val colors = MihomoTheme.colors
-    val meta = VpnMeta.getProtocolMeta(profile.protocol)
+    val protocol = VpnMeta.normalizeProtocol(profile.protocol)
+    val meta = VpnMeta.getProtocolMeta(protocol)
     val protoColors = meta.tone.resolveColors()
     val statusDisplay = VpnMeta.getStatusDisplay(profile.runtime.state, profile.enabled)
+    val routeMode = VpnMeta.normalizeRouteMode(profile.routing.routeMode)
+    val staticRoutes = remember(profile.routing.staticRoutes, profile.routing.intranetCidrs) {
+        VpnMeta.effectiveStaticRoutes(profile.routing)
+    }
+    val enabledVpnRouteCount = remember(staticRoutes) {
+        staticRoutes.count { it.enabled && VpnMeta.normalizeRouteAction(it.action) == VpnRouteAction.Vpn }
+    }
+    val enabledDirectRouteCount = remember(staticRoutes) {
+        staticRoutes.count { it.enabled && VpnMeta.normalizeRouteAction(it.action) == VpnRouteAction.Direct }
+    }
+    val assignedIps = remember(profile.runtime.assignedIps, profile.cachedPush) {
+        profile.runtime.assignedIps.ifEmpty { profile.cachedPush?.assignedIps.orEmpty() }
+    }
+    val pushedRoutes = remember(profile.runtime.pushedRoutes, profile.cachedPush) {
+        profile.runtime.pushedRoutes.ifEmpty { profile.cachedPush?.routes.orEmpty() }
+    }
+    val pushedDns = remember(profile.runtime.pushedDns, profile.cachedPush) {
+        profile.runtime.pushedDns.ifEmpty { profile.cachedPush?.dns.orEmpty() }
+    }
+    val redirectGateway = profile.runtime.pushedRedirectGateway || (profile.cachedPush?.redirectGateway == true)
     val ruleCount = if (profile.ruleCount > 0) {
         profile.ruleCount
     } else {
-        profile.routing.intranetCidrs.size + profile.routing.intranetDomains.size
+        enabledVpnRouteCount + enabledDirectRouteCount + profile.routing.intranetDomains.size
     }
 
     MihomoSurfaceCard(
@@ -690,7 +738,7 @@ private fun VpnProfileCard(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // 状态与元信息徽章行
+        // 状态与元信息徽章行（含接管模式、静态/排除路由计数、OpenVPN 推送路由计数）
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -703,13 +751,37 @@ private fun VpnProfileCard(
                 tone = statusDisplay.tone,
                 showDot = true,
             )
-            if (ruleCount > 0) {
+            MihomoBadge(
+                text = routeMode.shortLabel,
+                tone = routeMode.tone,
+            )
+            if (enabledVpnRouteCount > 0) {
+                MihomoBadge(
+                    text = "$enabledVpnRouteCount 条路由",
+                    tone = SemanticTone.Neutral,
+                )
+            } else if (enabledDirectRouteCount == 0 && ruleCount > 0) {
                 MihomoBadge(
                     text = "$ruleCount 条内网规则",
                     tone = SemanticTone.Neutral,
                 )
             }
-            if (profile.runtime.lastProbeOk && profile.runtime.lastProbeRttMs > 0) {
+            if (enabledDirectRouteCount > 0) {
+                MihomoBadge(
+                    text = "排除 $enabledDirectRouteCount",
+                    tone = SemanticTone.Amber,
+                )
+            }
+            if (protocol == VpnProtocolId.OpenVpn && pushedRoutes.isNotEmpty()) {
+                MihomoBadge(
+                    text = "推送 ${pushedRoutes.size} 路由",
+                    tone = if (profile.routing.acceptPushedRoutes) SemanticTone.Emerald else SemanticTone.Neutral,
+                )
+            }
+            if (profile.runtime.lastProbeOk &&
+                profile.runtime.lastProbeRttMs > 0 &&
+                !profile.runtime.lastProbeMode.equals("wake", ignoreCase = true)
+            ) {
                 MihomoBadge(
                     text = "RTT ${profile.runtime.lastProbeRttMs} ms",
                     tone = SemanticTone.Emerald,
@@ -721,6 +793,95 @@ private fun VpnProfileCard(
                     tone = SemanticTone.Accent,
                 )
             }
+        }
+
+        // OpenVPN 服务端推送紧凑状态条（分配 IP / 推送路由 / redirect-gateway）
+        if (protocol == VpnProtocolId.OpenVpn &&
+            (assignedIps.isNotEmpty() || pushedRoutes.isNotEmpty() || pushedDns.isNotEmpty() || redirectGateway)
+        ) {
+            Spacer(modifier = Modifier.height(8.dp))
+            val stripShape = RoundedCornerShape(8.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(stripShape)
+                    .background(colors.insetBg, stripShape)
+                    .border(
+                        1.dp,
+                        if (redirectGateway && routeMode != VpnRouteMode.Global) colors.amberBorder else colors.border,
+                        stripShape,
+                    )
+                    .clickable(role = Role.Button, onClick = onOpenRouting)
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    val parts = buildList {
+                        if (assignedIps.isNotEmpty()) add("IP ${assignedIps.first()}")
+                        if (pushedRoutes.isNotEmpty()) add("推送 ${pushedRoutes.size} 路由")
+                        if (pushedDns.isNotEmpty()) add("${pushedDns.size} DNS")
+                    }
+                    if (parts.isNotEmpty()) {
+                        Text(
+                            text = parts.joinToString(" / "),
+                            color = colors.textPrimary,
+                            style = MihomoTextStyles.monoCode,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (redirectGateway) {
+                        Text(
+                            text = if (routeMode == VpnRouteMode.Global) {
+                                "服务端推送全局网关（已处于全局接管）"
+                            } else {
+                                "服务端推送全局网关（保持${routeMode.shortLabel}，点此调整）"
+                            },
+                            color = colors.amber,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else if (pushedRoutes.isNotEmpty()) {
+                        val previewCidrs = pushedRoutes.take(2).joinToString(", ") +
+                            if (pushedRoutes.size > 2) " 等" else ""
+                        Text(
+                            text = previewCidrs,
+                            color = colors.textMuted,
+                            style = MihomoTextStyles.monoCode,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                MihomoButton(
+                    text = if (syncingPush) "拉取中" else "拉取",
+                    onClick = onSyncPush,
+                    variant = MihomoButtonVariant.Secondary,
+                    leadingIcon = MihomoIcons.RefreshCw,
+                    enabled = !syncingPush,
+                    loading = syncingPush,
+                    compact = true,
+                )
+            }
+        }
+
+        // 多隧道路由冲突提醒横幅
+        if (profile.routingConflicts.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            MihomoInlineBanner(
+                text = profile.routingConflicts.joinToString("；"),
+                tone = SemanticTone.Amber,
+                icon = MihomoIcons.AlertCircle,
+                actionLabel = "调整路由",
+                onAction = onOpenRouting,
+                maxLines = 3,
+            )
         }
 
         // 交互授权卡片：Tailscale / ZeroTier SSO 登录链接
@@ -801,7 +962,11 @@ private fun VpnProfileCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "ZeroTier 节点 ID（前往控制台勾选授权）",
+                        text = if (statusDisplay.state == VpnRuntimeState.Connected) {
+                            "ZeroTier 节点 ID（已授权）"
+                        } else {
+                            "ZeroTier 节点 ID（前往控制台勾选授权）"
+                        },
                         color = colors.textMuted,
                         fontSize = 10.5.sp,
                     )
@@ -821,6 +986,64 @@ private fun VpnProfileCard(
             }
         }
 
+        // ZeroTier 已分配 IP 与控制器托管网段紧凑信息条
+        if (protocol == VpnProtocolId.ZeroTier && (assignedIps.isNotEmpty() || pushedRoutes.isNotEmpty())) {
+            val hasUnaddedManagedRoutes = routeMode == VpnRouteMode.Split &&
+                pushedRoutes.any { cidr -> staticRoutes.none { it.cidr.equals(cidr, ignoreCase = true) } }
+            Spacer(modifier = Modifier.height(8.dp))
+            val stripShape = RoundedCornerShape(8.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(stripShape)
+                    .background(colors.insetBg, stripShape)
+                    .border(1.dp, colors.border, stripShape)
+                    .clickable(role = Role.Button, onClick = onOpenRouting)
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    val headerParts = buildList {
+                        if (assignedIps.isNotEmpty()) add("IP ${assignedIps.first()}")
+                        if (pushedRoutes.isNotEmpty()) add("托管 ${pushedRoutes.size} 网段")
+                    }
+                    if (headerParts.isNotEmpty()) {
+                        Text(
+                            text = headerParts.joinToString(" / "),
+                            color = colors.textPrimary,
+                            style = MihomoTextStyles.monoCode,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (pushedRoutes.isNotEmpty()) {
+                        val previewCidrs = pushedRoutes.take(2).joinToString(", ") +
+                            if (pushedRoutes.size > 2) " 等" else ""
+                        Text(
+                            text = previewCidrs,
+                            color = colors.textMuted,
+                            style = MihomoTextStyles.monoCode,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (hasUnaddedManagedRoutes) {
+                    MihomoButton(
+                        text = "添加路由",
+                        onClick = onPromoteRoutes,
+                        variant = MihomoButtonVariant.Secondary,
+                        leadingIcon = MihomoIcons.Plus,
+                        compact = true,
+                    )
+                }
+            }
+        }
+
         // EasyTier 组网节点摘要
         val peerSummary = profile.runtime.peerSummary.trim()
         if (peerSummary.isNotEmpty()) {
@@ -833,21 +1056,66 @@ private fun VpnProfileCard(
             )
         }
 
-        // 最新探活异常或运行态反馈消息
-        val errorOrMsg = when {
-            profile.runtime.lastProbeError.isNotBlank() -> profile.runtime.lastProbeError to SemanticTone.Rose
+        // 最新探活结果、运行态提示或配置引导横幅
+        val isWakeProbeOnly = profile.runtime.lastProbeOk &&
+            profile.runtime.lastProbeMode.equals("wake", ignoreCase = true) &&
+            profile.probe.target.isBlank()
+        val feedbackBanner: VpnCardFeedback? = when {
+            profile.runtime.lastProbeError.isNotBlank() && statusDisplay.state != VpnRuntimeState.AuthRequired -> {
+                val errText = profile.runtime.lastProbeError
+                val needsProbeConfig = errText.contains("探活目标") || errText.contains("托管路由")
+                VpnCardFeedback(
+                    text = errText,
+                    tone = SemanticTone.Rose,
+                    icon = MihomoIcons.AlertCircle,
+                    actionLabel = if (needsProbeConfig) "探活设置" else null,
+                    onAction = if (needsProbeConfig) onOpenDiagnostics else null,
+                )
+            }
             profile.runtime.lastMessage.isNotBlank() &&
                 (statusDisplay.state == VpnRuntimeState.Error || statusDisplay.state == VpnRuntimeState.AuthRequired) -> {
-                profile.runtime.lastMessage to statusDisplay.tone
+                VpnCardFeedback(
+                    text = profile.runtime.lastMessage,
+                    tone = statusDisplay.tone,
+                    icon = MihomoIcons.AlertCircle,
+                )
+            }
+            isWakeProbeOnly -> {
+                val connected = statusDisplay.state == VpnRuntimeState.Connected
+                VpnCardFeedback(
+                    text = profile.runtime.lastMessage.ifBlank {
+                        "组网隧道已唤醒；配置内网设备探活目标可测量真实延迟"
+                    },
+                    tone = if (connected) SemanticTone.Emerald else SemanticTone.Accent,
+                    icon = if (connected) MihomoIcons.Check else MihomoIcons.Info,
+                    actionLabel = "设置目标",
+                    onAction = onOpenDiagnostics,
+                )
+            }
+            protocol == VpnProtocolId.ZeroTier &&
+                statusDisplay.state == VpnRuntimeState.Connected &&
+                routeMode == VpnRouteMode.Split &&
+                enabledVpnRouteCount == 0 &&
+                ruleCount == 0 &&
+                pushedRoutes.isEmpty() -> {
+                VpnCardFeedback(
+                    text = "隧道已就绪，当前为分流模式且尚未配置内网网段",
+                    tone = SemanticTone.Accent,
+                    icon = MihomoIcons.Info,
+                    actionLabel = "添加路由",
+                    onAction = onOpenRouting,
+                )
             }
             else -> null
         }
-        if (errorOrMsg != null) {
+        if (feedbackBanner != null) {
             Spacer(modifier = Modifier.height(8.dp))
             MihomoInlineBanner(
-                text = errorOrMsg.first,
-                tone = errorOrMsg.second,
-                icon = MihomoIcons.AlertCircle,
+                text = feedbackBanner.text,
+                tone = feedbackBanner.tone,
+                icon = feedbackBanner.icon,
+                actionLabel = feedbackBanner.actionLabel,
+                onAction = feedbackBanner.onAction,
                 maxLines = 3,
             )
         }
@@ -856,11 +1124,11 @@ private fun VpnProfileCard(
         MihomoHairlineDivider()
         Spacer(modifier = Modifier.height(8.dp))
 
-        // 底部操作行
+        // 底部操作行：连接/探活 + 路由 + 编辑 + 删除（360dp 宽零拥挤、零溢出）
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             MihomoButton(
                 text = if (probing) "探活中..." else "连接 / 探活",
@@ -871,6 +1139,14 @@ private fun VpnProfileCard(
                 loading = probing,
                 compact = true,
                 modifier = Modifier.weight(1f),
+            )
+            MihomoButton(
+                text = "路由",
+                onClick = onOpenRouting,
+                variant = MihomoButtonVariant.Secondary,
+                leadingIcon = MihomoIcons.Route,
+                loading = loadingRouting,
+                compact = true,
             )
             MihomoButton(
                 text = "编辑",
@@ -1078,8 +1354,9 @@ private fun FilterProtocolPill(
     Box(
         modifier = Modifier
             .clip(shape)
-            .background(if (active) toneColors.background else colors.cardBg, shape)
-            .border(1.dp, if (active) toneColors.border else colors.border, shape)
+            .background(colors.cardBg, shape)
+            .then(if (active) Modifier.background(toneColors.background, shape) else Modifier)
+            .border(1.dp, if (active) toneColors.border else colors.cardSpecularBorder, shape)
             .clickable(role = Role.Tab, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
@@ -1092,3 +1369,11 @@ private fun FilterProtocolPill(
         )
     }
 }
+
+private data class VpnCardFeedback(
+    val text: String,
+    val tone: SemanticTone,
+    val icon: ImageVector,
+    val actionLabel: String? = null,
+    val onAction: (() -> Unit)? = null,
+)

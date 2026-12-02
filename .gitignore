@@ -1,6 +1,8 @@
 # Gradle 与 Android 构建产物
 .gradle/
 android/.gradle/
+.kotlin/
+android/.kotlin/
 android/build/
 android/app/build/
 android/**/build/

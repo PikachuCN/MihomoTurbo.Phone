@@ -70,7 +70,7 @@ inline fun <reified T> decodeRpcEnvelope(rawJson: String): Result<T> {
 }
 
 /**
- * 全部 42 个 Go JSON-RPC 方法名常量（与 core/bridge/app.go 一一对应）。
+ * 全部 44 个 Go JSON-RPC 方法名常量（与 core/bridge/app.go 一一对应）。
  */
 object RpcMethods {
     // 生命周期与代理控制（13）
@@ -97,7 +97,7 @@ object RpcMethods {
     const val DELETE_SUB = "delete_sub"
     const val SET_GROUP_STRATEGY = "set_group_strategy"
 
-    // VPN 中心（11）
+    // VPN 中心（13）
     const val LIST_VPNS = "list_vpns"
     const val GET_VPN_DETAIL = "get_vpn_detail"
     const val SAVE_VPN = "save_vpn"
@@ -109,6 +109,8 @@ object RpcMethods {
     const val IMPORT_VPN_WIREGUARD = "import_vpn_wireguard"
     const val IMPORT_VPN_OPENVPN = "import_vpn_openvpn"
     const val IMPORT_VPN_YAML = "import_vpn_yaml"
+    const val SYNC_VPN_PUSHED_ROUTES = "sync_vpn_pushed_routes"
+    const val PROMOTE_VPN_PUSHED_ROUTES = "promote_vpn_pushed_routes"
 
     // 配置与诊断（11）
     const val GET_CONFIG = "get_config"
@@ -180,6 +182,16 @@ fun parseCoreEvent(eventType: String, payloadJson: String): CoreEvent {
 // =============================================================================
 
 @Serializable
+data class MobileAppearanceConfig(
+    @SerialName("activeSkinId") val activeSkinId: String = "default",
+    @SerialName("surfaceMaterial") val surfaceMaterial: String = "glass",
+    @SerialName("glassPreset") val glassPreset: String = "balanced",
+    @SerialName("scrimOpacity") val scrimOpacity: Int = 34,
+    @SerialName("glassTransparency") val glassTransparency: Int = 52,
+    @SerialName("cardRadiusDp") val cardRadiusDp: Int = 12,
+)
+
+@Serializable
 data class MobileConfig(
     @SerialName("mode") val mode: String = "rule",
     @SerialName("tunEnabled") val tunEnabled: Boolean = true,
@@ -196,6 +208,7 @@ data class MobileConfig(
     @SerialName("lowMemoryMode") val lowMemoryMode: Boolean = true,
     @SerialName("memoryLimitMb") val memoryLimitMb: Int = 64,
     @SerialName("themeMode") val themeMode: String = "system",
+    @SerialName("appearance") val appearance: MobileAppearanceConfig = MobileAppearanceConfig(),
     @SerialName("selectedNodes") val selectedNodes: Map<String, String> = emptyMap(),
 )
 
@@ -238,6 +251,8 @@ data class RealSpeedRecord(
 @Serializable
 data class MemoryStats(
     @SerialName("processRssBytes") val processRssBytes: Long = 0L,
+    @SerialName("processPssBytes") val processPssBytes: Long = 0L,
+    @SerialName("goRuntimeBytes") val goRuntimeBytes: Long = 0L,
     @SerialName("goHeapAllocBytes") val goHeapAllocBytes: Long = 0L,
     @SerialName("goHeapInuseBytes") val goHeapInuseBytes: Long = 0L,
     @SerialName("goHeapSysBytes") val goHeapSysBytes: Long = 0L,
@@ -285,6 +300,8 @@ data class ProxyTrafficSample(
     @SerialName("downTotal") val downTotal: Long = 0L,
     @SerialName("activeConnections") val activeConnections: Int = 0,
     @SerialName("memoryRssBytes") val memoryRssBytes: Long = 0L,
+    @SerialName("memoryGoBytes") val memoryGoBytes: Long = 0L,
+    @SerialName("memoryPssBytes") val memoryPssBytes: Long = 0L,
 )
 
 @Serializable
@@ -384,13 +401,37 @@ data class GeoDBStatus(
 // =============================================================================
 
 @Serializable
+data class VPNStaticRoute(
+    @SerialName("cidr") val cidr: String = "",
+    @SerialName("action") val action: String = "vpn",
+    @SerialName("enabled") val enabled: Boolean = true,
+    @SerialName("note") val note: String = "",
+)
+
+@Serializable
+data class VPNPushedState(
+    @SerialName("assignedIps") val assignedIps: List<String> = emptyList(),
+    @SerialName("routes") val routes: List<String> = emptyList(),
+    @SerialName("dns") val dns: List<String> = emptyList(),
+    @SerialName("redirectGateway") val redirectGateway: Boolean = false,
+    @SerialName("updatedAt") val updatedAt: String = "",
+)
+
+@Serializable
 data class VPNRoutingConfig(
     @SerialName("intranetCidrs") val intranetCidrs: List<String> = emptyList(),
+    @SerialName("staticRoutes") val staticRoutes: List<VPNStaticRoute> = emptyList(),
     @SerialName("intranetDomains") val intranetDomains: List<String> = emptyList(),
     @SerialName("intranetDns") val intranetDns: List<String> = emptyList(),
+    @SerialName("routeMode") val routeMode: String = "split",
+    @SerialName("resolveRoutes") val resolveRoutes: Boolean = false,
+    @SerialName("bypassFakeIp") val bypassFakeIp: Boolean = true,
+    @SerialName("acceptPushedRoutes") val acceptPushedRoutes: Boolean = true,
+    @SerialName("acceptPushedDns") val acceptPushedDns: Boolean = true,
     @SerialName("autoProtocolDns") val autoProtocolDns: Boolean = false,
     @SerialName("includeInVpnGroup") val includeInVpnGroup: Boolean = true,
     @SerialName("dialerProxy") val dialerProxy: String = "",
+    @SerialName("ipVersion") val ipVersion: String = "",
 )
 
 @Serializable
@@ -701,8 +742,13 @@ data class VPNRuntimeInfo(
     @SerialName("zeroTierNodeId") val zeroTierNodeId: String = "",
     @SerialName("easyTierInstanceId") val easyTierInstanceId: String = "",
     @SerialName("peerSummary") val peerSummary: String = "",
+    @SerialName("assignedIps") val assignedIps: List<String> = emptyList(),
+    @SerialName("pushedRoutes") val pushedRoutes: List<String> = emptyList(),
+    @SerialName("pushedDns") val pushedDns: List<String> = emptyList(),
+    @SerialName("pushedRedirectGateway") val pushedRedirectGateway: Boolean = false,
     @SerialName("lastMessage") val lastMessage: String = "",
     @SerialName("lastProbeOk") val lastProbeOk: Boolean = false,
+    @SerialName("lastProbeMode") val lastProbeMode: String = "",
     @SerialName("lastProbeRttMs") val lastProbeRttMs: Int = 0,
     @SerialName("lastProbeTarget") val lastProbeTarget: String = "",
     @SerialName("lastProbeError") val lastProbeError: String = "",
@@ -728,6 +774,7 @@ data class VPNProfileRecord(
     @SerialName("trusttunnel") val trusttunnel: TrustTunnelVPNConfig? = null,
     @SerialName("zerotier") val zerotier: ZeroTierVPNConfig? = null,
     @SerialName("openvpn") val openvpn: OpenVPNConfig? = null,
+    @SerialName("cachedPush") val cachedPush: VPNPushedState? = null,
     @SerialName("createdAt") val createdAt: String = "",
     @SerialName("updatedAt") val updatedAt: String = "",
 ) {
@@ -766,6 +813,8 @@ data class VPNProfileSummary(
     @SerialName("ruleCount") val ruleCount: Int = 0,
     @SerialName("secretMask") val secretMask: VPNSecretMask = VPNSecretMask(),
     @SerialName("runtime") val runtime: VPNRuntimeInfo = VPNRuntimeInfo(),
+    @SerialName("cachedPush") val cachedPush: VPNPushedState? = null,
+    @SerialName("routingConflicts") val routingConflicts: List<String> = emptyList(),
     @SerialName("hasStateDir") val hasStateDir: Boolean = false,
     @SerialName("createdAt") val createdAt: String = "",
     @SerialName("updatedAt") val updatedAt: String = "",
@@ -815,9 +864,11 @@ data class VPNYAMLPreview(
     @SerialName("proxyYaml") val proxyYaml: String = "",
     @SerialName("rules") val rules: List<String> = emptyList(),
     @SerialName("dnsNameservers") val dnsNameservers: Map<String, String> = emptyMap(),
+    @SerialName("fakeIpFilter") val fakeIpFilter: List<String> = emptyList(),
     @SerialName("valid") val valid: Boolean = false,
     @SerialName("validationError") val validationError: String = "",
     @SerialName("warnings") val warnings: List<String> = emptyList(),
+    @SerialName("conflicts") val conflicts: List<String> = emptyList(),
     @SerialName("secretsRevealed") val secretsRevealed: Boolean = false,
 )
 
@@ -842,7 +893,7 @@ data class VPNStatusUpdate(
 )
 
 // =============================================================================
-// JSON-RPC 请求与响应模型（对齐 core/bridge/app.go 全部 42 个方法）
+// JSON-RPC 请求与响应模型（对齐 core/bridge/app.go 全部 44 个方法）
 // =============================================================================
 
 @Serializable
@@ -1011,6 +1062,31 @@ data class ImportVPNOpenVPNRequest(
 @Serializable
 data class ImportVPNYamlRequest(
     @SerialName("content") val content: String,
+)
+
+@Serializable
+data class SyncVPNPushedRoutesResult(
+    @SerialName("profileId") val profileId: String = "",
+    @SerialName("pushed") val pushed: VPNPushedState = VPNPushedState(),
+    @SerialName("changed") val changed: Boolean = false,
+    @SerialName("reloaded") val reloaded: Boolean = false,
+    @SerialName("detail") val detail: VPNProfileDetail = VPNProfileDetail(),
+    @SerialName("message") val message: String = "",
+)
+
+@Serializable
+data class PromoteVPNPushedRoutesRequest(
+    @SerialName("id") val id: String,
+    @SerialName("includeDns") val includeDns: Boolean = true,
+)
+
+@Serializable
+data class PromoteVPNPushedRoutesResult(
+    @SerialName("profileId") val profileId: String = "",
+    @SerialName("addedRoutes") val addedRoutes: Int = 0,
+    @SerialName("addedDns") val addedDns: Int = 0,
+    @SerialName("detail") val detail: VPNProfileDetail = VPNProfileDetail(),
+    @SerialName("message") val message: String = "",
 )
 
 @Serializable

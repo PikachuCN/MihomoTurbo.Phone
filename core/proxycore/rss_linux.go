@@ -24,3 +24,19 @@ func GetProcessRSSBytes() uint64 {
 	runtime.ReadMemStats(&ms)
 	return ms.Sys
 }
+
+// GetProcessPSSBytes reads proportional set size (PSS) from /proc/self/smaps_rollup on Linux/Android,
+// falling back to anonymous RSS (RssAnon) from /proc/self/status, and finally to GetProcessRSSBytes().
+func GetProcessPSSBytes() uint64 {
+	if raw, err := os.ReadFile("/proc/self/smaps_rollup"); err == nil {
+		if pss := parseProcSmapsRollupPSS(string(raw)); pss > 0 {
+			return pss
+		}
+	}
+	if raw, err := os.ReadFile("/proc/self/status"); err == nil {
+		if anon := parseProcStatusRssAnon(string(raw)); anon > 0 {
+			return anon
+		}
+	}
+	return GetProcessRSSBytes()
+}

@@ -2,7 +2,9 @@ package store
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -153,5 +155,92 @@ func TestStoreConcurrentAccess(t *testing.T) {
 
 	if len(st.AllRealSpeeds()) != 8 {
 		t.Fatalf("expected 8 real speed records, got %d", len(st.AllRealSpeeds()))
+	}
+}
+
+func TestStoreLegacyConfigAppearanceMigrationAndSave(t *testing.T) {
+	dir := t.TempDir()
+	legacyJSON := `{
+  "mode": "rule",
+  "tunEnabled": true,
+  "perAppMode": "all",
+  "perAppPackages": [],
+  "allowLan": false,
+  "bypassLan": true,
+  "mixedPort": 7890,
+  "ipv6": false,
+  "logLevel": "info",
+  "groupStrategy": "smart",
+  "recordRealSpeedPeak": true,
+  "lowMemoryMode": true,
+  "memoryLimitMb": 64,
+  "themeMode": "dark",
+  "selectedNodes": {
+    "节点选择": "香港 01"
+  }
+}
+`
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(legacyJSON), 0o644); err != nil {
+		t.Fatalf("write legacy config.json: %v", err)
+	}
+
+	st, err := New(dir)
+	if err != nil {
+		t.Fatalf("New store from legacy config failed: %v", err)
+	}
+	loaded := st.GetConfig()
+	if loaded.ThemeMode != "dark" || loaded.SelectedNodes["节点选择"] != "香港 01" {
+		t.Fatalf("legacy fields lost after load: %+v", loaded)
+	}
+	if loaded.Appearance != model.DefaultMobileAppearance() {
+		t.Fatalf("expected legacy config migrated to default appearance %+v, got %+v", model.DefaultMobileAppearance(), loaded.Appearance)
+	}
+
+	// Update appearance including explicit 0 slider values and save
+	want := model.MobileAppearanceConfig{
+		ActiveSkinID:      "aurora-glass",
+		SurfaceMaterial:   "mica",
+		GlassPreset:       "custom",
+		ScrimOpacity:      0,
+		GlassTransparency: 0,
+		CardRadiusDp:      16,
+	}
+	loaded.Appearance = want
+	saved, err := st.SaveConfig(loaded)
+	if err != nil {
+		t.Fatalf("SaveConfig with appearance failed: %v", err)
+	}
+	if saved.Appearance != want {
+		t.Fatalf("saved appearance mismatch: want %+v, got %+v", want, saved.Appearance)
+	}
+
+	rawOnDisk, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read persisted config.json: %v", err)
+	}
+	diskStr := string(rawOnDisk)
+	for _, token := range []string{
+		`"appearance"`,
+		`"activeSkinId": "aurora-glass"`,
+		`"surfaceMaterial": "mica"`,
+		`"glassPreset": "custom"`,
+		`"scrimOpacity": 0`,
+		`"glassTransparency": 0`,
+		`"cardRadiusDp": 16`,
+	} {
+		if !strings.Contains(diskStr, token) {
+			t.Fatalf("expected %s in config.json, got:\n%s", token, diskStr)
+		}
+	}
+
+	// Re-open store and confirm persisted appearance (with explicit 0 values) reloads intact
+	reopened, err := New(dir)
+	if err != nil {
+		t.Fatalf("reopen store failed: %v", err)
+	}
+	reloaded := reopened.GetConfig()
+	if reloaded.Appearance != want {
+		t.Fatalf("reloaded appearance mismatch: want %+v, got %+v", want, reloaded.Appearance)
 	}
 }

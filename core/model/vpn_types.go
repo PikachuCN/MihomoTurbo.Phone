@@ -105,28 +105,105 @@ func VPNProtocolDisplayName(protocol string) string {
 	}
 }
 
-// VPNRoutingConfig defines intranet split-tunneling rules, DNS integration, and optional upstream dialer-proxy chaining.
+// VPN routing mode constants.
+const (
+	VPNRouteModeSplit   = "split"
+	VPNRouteModePrivate = "private"
+	VPNRouteModeGlobal  = "global"
+)
+
+// VPN static route action constants.
+const (
+	VPNRouteActionVPN    = "vpn"
+	VPNRouteActionDirect = "direct"
+)
+
+// BoolPtr returns a pointer to v.
+func BoolPtr(v bool) *bool {
+	return &v
+}
+
+// VPNStaticRoute represents one structured static route bound to a VPN profile.
+type VPNStaticRoute struct {
+	CIDR    string `json:"cidr"`
+	Action  string `json:"action"`         // "vpn" (default) | "direct" (exclude/bypass)
+	Enabled bool   `json:"enabled"`        // whether this route takes effect
+	Note    string `json:"note,omitempty"` // optional Chinese/ASCII remark
+}
+
+// VPNPushedState persists the latest server-pushed routes/DNS observed from OpenVPN PUSH_REPLY
+// so pushed routes survive restarts and prevent redundant hot-reload loops.
+type VPNPushedState struct {
+	AssignedIPs     []string `json:"assignedIps,omitempty"`
+	Routes          []string `json:"routes,omitempty"`
+	DNS             []string `json:"dns,omitempty"`
+	RedirectGateway bool     `json:"redirectGateway,omitempty"`
+	UpdatedAt       string   `json:"updatedAt,omitempty"`
+}
+
+// VPNRoutingConfig defines static routing, split/private/global takeover, DNS/Fake-IP policy, and dialer chaining.
 type VPNRoutingConfig struct {
-	IntranetCIDRs     []string `json:"intranetCidrs"`
-	IntranetDomains   []string `json:"intranetDomains"`
-	IntranetDNS       []string `json:"intranetDns"`
-	AutoProtocolDNS   bool     `json:"autoProtocolDns"`
-	IncludeInVPNGroup bool     `json:"includeInVpnGroup"`
-	DialerProxy       string   `json:"dialerProxy,omitempty"`
+	IntranetCIDRs      []string         `json:"intranetCidrs"`
+	StaticRoutes       []VPNStaticRoute `json:"staticRoutes,omitempty"`
+	IntranetDomains    []string         `json:"intranetDomains"`
+	IntranetDNS        []string         `json:"intranetDns"`
+	RouteMode          string           `json:"routeMode,omitempty"`          // "split" (default), "private", "global"
+	ResolveRoutes      bool             `json:"resolveRoutes,omitempty"`      // false => emit no-resolve; true => allow DNS resolution before IP-CIDR match
+	BypassFakeIP       *bool            `json:"bypassFakeIp,omitempty"`       // nil/true => append IntranetDomains to dns.fake-ip-filter
+	AcceptPushedRoutes *bool            `json:"acceptPushedRoutes,omitempty"` // OpenVPN: nil/true => auto merge PUSH_REPLY routes
+	AcceptPushedDNS    *bool            `json:"acceptPushedDns,omitempty"`    // OpenVPN: nil/true => auto merge PUSH_REPLY DNS
+	AutoProtocolDNS    bool             `json:"autoProtocolDns"`
+	IncludeInVPNGroup  bool             `json:"includeInVpnGroup"`
+	DialerProxy        string           `json:"dialerProxy,omitempty"`
+	IPVersion          string           `json:"ipVersion,omitempty"` // "", "dual", "ipv4", "ipv6", "ipv4-prefer", "ipv6-prefer"
+}
+
+// EffectiveRouteMode returns the canonical route mode ("split", "private", or "global").
+func (c VPNRoutingConfig) EffectiveRouteMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.RouteMode)) {
+	case VPNRouteModePrivate:
+		return VPNRouteModePrivate
+	case VPNRouteModeGlobal:
+		return VPNRouteModeGlobal
+	default:
+		return VPNRouteModeSplit
+	}
+}
+
+// EffectiveBypassFakeIP reports whether intranet/protocol domains should be appended to dns.fake-ip-filter.
+func (c VPNRoutingConfig) EffectiveBypassFakeIP() bool {
+	return c.BypassFakeIP == nil || *c.BypassFakeIP
+}
+
+// EffectiveAcceptPushedRoutes reports whether server-pushed OpenVPN routes should be merged automatically.
+func (c VPNRoutingConfig) EffectiveAcceptPushedRoutes() bool {
+	return c.AcceptPushedRoutes == nil || *c.AcceptPushedRoutes
+}
+
+// EffectiveAcceptPushedDNS reports whether server-pushed OpenVPN DNS servers should be merged automatically.
+func (c VPNRoutingConfig) EffectiveAcceptPushedDNS() bool {
+	return c.AcceptPushedDNS == nil || *c.AcceptPushedDNS
 }
 
 // DefaultVPNRoutingConfig returns sensible default intranet routing settings for a given VPN protocol.
 func DefaultVPNRoutingConfig(protocol VPNProtocol) VPNRoutingConfig {
 	cfg := VPNRoutingConfig{
-		IntranetCIDRs:     []string{},
-		IntranetDomains:   []string{},
-		IntranetDNS:       []string{},
-		AutoProtocolDNS:   false,
-		IncludeInVPNGroup: true,
+		IntranetCIDRs:      []string{},
+		IntranetDomains:    []string{},
+		IntranetDNS:        []string{},
+		RouteMode:          VPNRouteModeSplit,
+		BypassFakeIP:       BoolPtr(true),
+		AcceptPushedRoutes: BoolPtr(true),
+		AcceptPushedDNS:    BoolPtr(true),
+		AutoProtocolDNS:    false,
+		IncludeInVPNGroup:  true,
 	}
 	switch NormalizeVPNProtocol(protocol) {
 	case VPNProtocolTailscale:
 		cfg.IntranetCIDRs = []string{"100.64.0.0/10"}
+		cfg.StaticRoutes = []VPNStaticRoute{
+			{CIDR: "100.64.0.0/10", Action: VPNRouteActionVPN, Enabled: true},
+		}
 		cfg.IntranetDomains = []string{"ts.net"}
 		cfg.AutoProtocolDNS = true
 	case VPNProtocolEasyTier:
@@ -445,21 +522,26 @@ type VPNSecretMask struct {
 	HasOpenVPNPassword       bool `json:"hasOpenvpnPassword"`
 }
 
-// VPNRuntimeInfo captures live connection status, interactive auth links/IDs, and latest probe telemetry.
+// VPNRuntimeInfo captures live connection status, interactive auth links/IDs, server push state, and latest probe telemetry.
 type VPNRuntimeInfo struct {
-	State              string `json:"state"` // "disabled" | "idle" | "connecting" | "connected" | "auth_required" | "error"
-	RuntimeProxyName   string `json:"runtimeProxyName,omitempty"`
-	AuthURL            string `json:"authUrl,omitempty"`
-	ZeroTierNodeID     string `json:"zeroTierNodeId,omitempty"`
-	EasyTierInstanceID string `json:"easyTierInstanceId,omitempty"`
-	PeerSummary        string `json:"peerSummary,omitempty"`
-	LastMessage        string `json:"lastMessage,omitempty"`
-	LastProbeOK        bool   `json:"lastProbeOk"`
-	LastProbeRTTMs     int    `json:"lastProbeRttMs,omitempty"`
-	LastProbeTarget    string `json:"lastProbeTarget,omitempty"`
-	LastProbeError     string `json:"lastProbeError,omitempty"`
-	LastProbeAt        string `json:"lastProbeAt,omitempty"`
-	UpdatedAt          string `json:"updatedAt,omitempty"`
+	State                 string   `json:"state"` // "disabled" | "idle" | "connecting" | "connected" | "auth_required" | "error"
+	RuntimeProxyName      string   `json:"runtimeProxyName,omitempty"`
+	AuthURL               string   `json:"authUrl,omitempty"`
+	ZeroTierNodeID        string   `json:"zeroTierNodeId,omitempty"`
+	EasyTierInstanceID    string   `json:"easyTierInstanceId,omitempty"`
+	PeerSummary           string   `json:"peerSummary,omitempty"`
+	AssignedIPs           []string `json:"assignedIps,omitempty"`
+	PushedRoutes          []string `json:"pushedRoutes,omitempty"`
+	PushedDNS             []string `json:"pushedDns,omitempty"`
+	PushedRedirectGateway bool     `json:"pushedRedirectGateway,omitempty"`
+	LastMessage           string   `json:"lastMessage,omitempty"`
+	LastProbeOK           bool     `json:"lastProbeOk"`
+	LastProbeMode         string   `json:"lastProbeMode,omitempty"`
+	LastProbeRTTMs        int      `json:"lastProbeRttMs,omitempty"`
+	LastProbeTarget       string   `json:"lastProbeTarget,omitempty"`
+	LastProbeError        string   `json:"lastProbeError,omitempty"`
+	LastProbeAt           string   `json:"lastProbeAt,omitempty"`
+	UpdatedAt             string   `json:"updatedAt,omitempty"`
 }
 
 // VPNProfileRecord is the persisted non-sensitive representation of one VPN tunnel in vpn_profiles.json.
@@ -472,6 +554,7 @@ type VPNProfileRecord struct {
 	SortOrder   int                   `json:"sortOrder"`
 	Routing     VPNRoutingConfig      `json:"routing"`
 	Probe       VPNProbeConfig        `json:"probe"`
+	CachedPush  *VPNPushedState       `json:"cachedPush,omitempty"`
 	WireGuard   *WireGuardVPNConfig   `json:"wireguard,omitempty"`
 	EasyTier    *EasyTierVPNConfig    `json:"easytier,omitempty"`
 	Tailscale   *TailscaleVPNConfig   `json:"tailscale,omitempty"`
@@ -486,21 +569,23 @@ type VPNProfileRecord struct {
 
 // VPNProfileSummary is the sanitized card-level view returned to the VPN Center list screen.
 type VPNProfileSummary struct {
-	ID              string           `json:"id"`
-	Name            string           `json:"name"`
-	Protocol        VPNProtocol      `json:"protocol"`
-	Enabled         bool             `json:"enabled"`
-	Note            string           `json:"note,omitempty"`
-	SortOrder       int              `json:"sortOrder"`
-	EndpointSummary string           `json:"endpointSummary"`
-	Routing         VPNRoutingConfig `json:"routing"`
-	Probe           VPNProbeConfig   `json:"probe"`
-	RuleCount       int              `json:"ruleCount"`
-	SecretMask      VPNSecretMask    `json:"secretMask"`
-	Runtime         VPNRuntimeInfo   `json:"runtime"`
-	HasStateDir     bool             `json:"hasStateDir"`
-	CreatedAt       string           `json:"createdAt,omitempty"`
-	UpdatedAt       string           `json:"updatedAt,omitempty"`
+	ID               string           `json:"id"`
+	Name             string           `json:"name"`
+	Protocol         VPNProtocol      `json:"protocol"`
+	Enabled          bool             `json:"enabled"`
+	Note             string           `json:"note,omitempty"`
+	SortOrder        int              `json:"sortOrder"`
+	EndpointSummary  string           `json:"endpointSummary"`
+	Routing          VPNRoutingConfig `json:"routing"`
+	Probe            VPNProbeConfig   `json:"probe"`
+	CachedPush       *VPNPushedState  `json:"cachedPush,omitempty"`
+	RoutingConflicts []string         `json:"routingConflicts,omitempty"`
+	RuleCount        int              `json:"ruleCount"`
+	SecretMask       VPNSecretMask    `json:"secretMask"`
+	Runtime          VPNRuntimeInfo   `json:"runtime"`
+	HasStateDir      bool             `json:"hasStateDir"`
+	CreatedAt        string           `json:"createdAt,omitempty"`
+	UpdatedAt        string           `json:"updatedAt,omitempty"`
 }
 
 // VPNProfileDetail is returned when opening a VPN profile in the editor sheet (sanitized, no raw secrets).
@@ -565,11 +650,32 @@ type VPNImportResult struct {
 type VPNYAMLPreview struct {
 	ProxyYAML       string            `json:"proxyYaml"`
 	Rules           []string          `json:"rules"`
+	FakeIPFilter    []string          `json:"fakeIpFilter,omitempty"`
 	DNSNameservers  map[string]string `json:"dnsNameservers,omitempty"`
+	Conflicts       []string          `json:"conflicts,omitempty"`
 	Valid           bool              `json:"valid"`
 	ValidationError string            `json:"validationError,omitempty"`
 	Warnings        []string          `json:"warnings,omitempty"`
 	SecretsRevealed bool              `json:"secretsRevealed"`
+}
+
+// SyncVPNPushedRoutesResult is returned by RPC "sync_vpn_pushed_routes".
+type SyncVPNPushedRoutesResult struct {
+	ProfileID string           `json:"profileId"`
+	Pushed    VPNPushedState   `json:"pushed"`
+	Changed   bool             `json:"changed"`
+	Reloaded  bool             `json:"reloaded"`
+	Detail    VPNProfileDetail `json:"detail"`
+	Message   string           `json:"message"`
+}
+
+// PromoteVPNPushedRoutesResult is returned by RPC "promote_vpn_pushed_routes".
+type PromoteVPNPushedRoutesResult struct {
+	ProfileID   string           `json:"profileId"`
+	AddedRoutes int              `json:"addedRoutes"`
+	AddedDNS    int              `json:"addedDns"`
+	Detail      VPNProfileDetail `json:"detail"`
+	Message     string           `json:"message"`
 }
 
 // VPNProbeResult reports the outcome of probing a VPN profile's intranet or tunnel reachability.

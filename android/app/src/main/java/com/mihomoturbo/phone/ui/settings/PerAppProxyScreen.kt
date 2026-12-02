@@ -66,6 +66,7 @@ import com.mihomoturbo.phone.ui.components.MihomoSwitch
 import com.mihomoturbo.phone.ui.components.SegmentOption
 import com.mihomoturbo.phone.ui.components.SemanticTone
 import com.mihomoturbo.phone.ui.icons.MihomoIcons
+import com.mihomoturbo.phone.ui.theme.MihomoSkinBackdrop
 import com.mihomoturbo.phone.ui.theme.MihomoTextStyles
 import com.mihomoturbo.phone.ui.theme.MihomoTheme
 import kotlinx.coroutines.Dispatchers
@@ -171,256 +172,263 @@ fun PerAppProxyScreen(
         else -> "全部应用流量均走代理隧道（MihomoTurbo 自身已自动排除防止回环）"
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(colors.rootBg)
-            .statusBarsPadding()
-            .navigationBarsPadding(),
-    ) {
-        // 顶栏
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(colors.insetBg)
-                    .border(1.dp, colors.border, RoundedCornerShape(8.dp))
-                    .clickable(role = Role.Button, onClick = onBack),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = MihomoIcons.ChevronLeft,
-                    contentDescription = "返回",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(17.dp),
-                )
-            }
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(1.dp),
-            ) {
-                Text(
-                    text = "分应用代理",
-                    color = colors.textPrimary,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = "已选 ${selectedPackages.size} 项",
-                    color = colors.textMuted,
-                    style = MihomoTextStyles.tabularSmall,
-                    maxLines = 1,
-                )
-            }
-
-            MihomoButton(
-                text = "保存",
-                onClick = { onSave(selectedMode, selectedPackages) },
-                variant = MihomoButtonVariant.Primary,
-                compact = true,
-            )
-        }
-
-        MihomoHairlineDivider()
-
-        // 顶部配置控制区
+    MihomoSkinBackdrop(modifier = modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .fillMaxSize()
+                .navigationBarsPadding(),
         ) {
-            MihomoSegmentedControl(
-                options = PerAppModeOptions,
-                selectedValue = selectedMode,
-                onSelect = { selectedMode = it },
-                equalWidth = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            MihomoInlineBanner(
-                text = modeDescription,
-                tone = if (selectedMode == "all") SemanticTone.Neutral else SemanticTone.Accent,
-                icon = MihomoIcons.Info,
-                maxLines = 2,
-            )
-
-            MihomoSearchBar(
-                query = searchQuery,
-                onQueryChange = { searchQuery = it },
-                placeholder = "搜索应用名或包名...",
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            // 系统应用过滤开关 + 批量选择按钮
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    MihomoSwitch(
-                        checked = showSystemApps,
-                        onCheckedChange = { showSystemApps = it },
-                    )
-                    Text(
-                        text = "显示系统应用",
-                        color = colors.textSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    MihomoButton(
-                        text = "全选当前",
-                        onClick = {
-                            if (filteredApps.isNotEmpty()) {
-                                selectedPackages = selectedPackages + filteredApps.map { it.packageName }
-                            }
-                        },
-                        variant = MihomoButtonVariant.Secondary,
-                        enabled = !loading && filteredApps.isNotEmpty(),
-                        compact = true,
-                    )
-                    MihomoButton(
-                        text = "清空已选",
-                        onClick = { selectedPackages = emptySet() },
-                        variant = MihomoButtonVariant.Ghost,
-                        enabled = selectedPackages.isNotEmpty(),
-                        compact = true,
-                    )
-                }
-            }
-
-            // 统计行
-            Row(
+            // 顶栏
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .background(colors.barBg)
+                    .statusBarsPadding(),
             ) {
-                Text(
-                    text = if (loading) "正在统计应用..." else "当前列表 ${filteredApps.size} 个应用",
-                    color = colors.textMuted,
-                    style = MihomoTextStyles.tabularSmall,
-                )
-                Text(
-                    text = when (selectedMode) {
-                        "allow" -> "白名单已选 ${selectedPackages.size} 项"
-                        "disallow" -> "绕过名单已选 ${selectedPackages.size} 项"
-                        else -> "已预选 ${selectedPackages.size} 项（切换模式后生效）"
-                    },
-                    color = if (selectedMode == "all") colors.textMuted else colors.accent,
-                    style = MihomoTextStyles.tabularSmall,
-                )
-            }
-        }
-
-        // 应用列表区域
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .padding(horizontal = 16.dp),
-        ) {
-            when {
-                loading -> {
-                    Column(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.insetBg)
+                            .border(1.dp, colors.border, RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button, onClick = onBack),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(22.dp),
-                            strokeWidth = 2.dp,
-                            color = colors.accent,
+                        Icon(
+                            imageVector = MihomoIcons.ChevronLeft,
+                            contentDescription = "返回",
+                            tint = colors.textPrimary,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(1.dp),
+                    ) {
+                        Text(
+                            text = "分应用代理",
+                            color = colors.textPrimary,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = "正在加载本机已安装应用...",
+                            text = "已选 ${selectedPackages.size} 项",
                             color = colors.textMuted,
-                            fontSize = 12.5.sp,
+                            style = MihomoTextStyles.tabularSmall,
+                            maxLines = 1,
+                        )
+                    }
+
+                    MihomoButton(
+                        text = "保存",
+                        onClick = { onSave(selectedMode, selectedPackages) },
+                        variant = MihomoButtonVariant.Primary,
+                        compact = true,
+                    )
+                }
+
+                MihomoHairlineDivider()
+            }
+
+            // 顶部配置控制区
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                MihomoSegmentedControl(
+                    options = PerAppModeOptions,
+                    selectedValue = selectedMode,
+                    onSelect = { selectedMode = it },
+                    equalWidth = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                MihomoInlineBanner(
+                    text = modeDescription,
+                    tone = if (selectedMode == "all") SemanticTone.Neutral else SemanticTone.Accent,
+                    icon = MihomoIcons.Info,
+                    maxLines = 2,
+                )
+
+                MihomoSearchBar(
+                    query = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    placeholder = "搜索应用名或包名...",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                // 系统应用过滤开关 + 批量选择按钮
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        MihomoSwitch(
+                            checked = showSystemApps,
+                            onCheckedChange = { showSystemApps = it },
+                        )
+                        Text(
+                            text = "显示系统应用",
+                            color = colors.textSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        MihomoButton(
+                            text = "全选当前",
+                            onClick = {
+                                if (filteredApps.isNotEmpty()) {
+                                    selectedPackages = selectedPackages + filteredApps.map { it.packageName }
+                                }
+                            },
+                            variant = MihomoButtonVariant.Secondary,
+                            enabled = !loading && filteredApps.isNotEmpty(),
+                            compact = true,
+                        )
+                        MihomoButton(
+                            text = "清空已选",
+                            onClick = { selectedPackages = emptySet() },
+                            variant = MihomoButtonVariant.Ghost,
+                            enabled = selectedPackages.isNotEmpty(),
+                            compact = true,
                         )
                     }
                 }
 
-                loadError != null -> {
-                    MihomoEmptyState(
-                        title = "无法读取应用列表",
-                        description = loadError.orEmpty(),
-                        icon = MihomoIcons.AlertCircle,
-                        modifier = Modifier.align(Alignment.TopCenter),
+                // 统计行
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (loading) "正在统计应用..." else "当前列表 ${filteredApps.size} 个应用",
+                        color = colors.textMuted,
+                        style = MihomoTextStyles.tabularSmall,
+                    )
+                    Text(
+                        text = when (selectedMode) {
+                            "allow" -> "白名单已选 ${selectedPackages.size} 项"
+                            "disallow" -> "绕过名单已选 ${selectedPackages.size} 项"
+                            else -> "已预选 ${selectedPackages.size} 项（切换模式后生效）"
+                        },
+                        color = if (selectedMode == "all") colors.textMuted else colors.accent,
+                        style = MihomoTextStyles.tabularSmall,
                     )
                 }
+            }
 
-                filteredApps.isEmpty() -> {
-                    val hasSearch = searchQuery.isNotBlank()
-                    MihomoEmptyState(
-                        title = if (hasSearch) "未找到匹配应用" else "暂无可显示的用户应用",
-                        description = if (hasSearch) {
-                            "请尝试调整搜索关键词，或开启「显示系统应用」后查找"
-                        } else {
-                            "当前设备未检测到第三方安装应用，可开启「显示系统应用」选择系统内置应用"
-                        },
-                        icon = MihomoIcons.Smartphone,
-                        actionLabel = if (!showSystemApps) "显示系统应用" else if (hasSearch) "清空搜索" else null,
-                        onAction = {
-                            if (!showSystemApps) {
-                                showSystemApps = true
-                            } else if (hasSearch) {
-                                searchQuery = ""
-                            }
-                        },
-                        modifier = Modifier.align(Alignment.TopCenter),
-                    )
-                }
-
-                else -> {
-                    MihomoSurfaceCard(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(bottom = 12.dp)
-                            .alpha(if (selectedMode == "all") 0.84f else 1f),
-                        contentPadding = PaddingValues(0.dp),
-                    ) {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
+            // 应用列表区域
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(horizontal = 16.dp),
+            ) {
+                when {
+                    loading -> {
+                        Column(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            itemsIndexed(
-                                items = filteredApps,
-                                key = { _, app -> app.packageName },
-                            ) { index, app ->
-                                val isChecked = selectedPackages.contains(app.packageName)
-                                PerAppListRow(
-                                    app = app,
-                                    checked = isChecked,
-                                    iconPx = iconPx,
-                                    iconCache = iconCache,
-                                    showDivider = index < filteredApps.lastIndex,
-                                    onToggle = {
-                                        selectedPackages = if (isChecked) {
-                                            selectedPackages - app.packageName
-                                        } else {
-                                            selectedPackages + app.packageName
-                                        }
-                                    },
-                                )
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.accent,
+                            )
+                            Text(
+                                text = "正在加载本机已安装应用...",
+                                color = colors.textMuted,
+                                fontSize = 12.5.sp,
+                            )
+                        }
+                    }
+
+                    loadError != null -> {
+                        MihomoEmptyState(
+                            title = "无法读取应用列表",
+                            description = loadError.orEmpty(),
+                            icon = MihomoIcons.AlertCircle,
+                            modifier = Modifier.align(Alignment.TopCenter),
+                        )
+                    }
+
+                    filteredApps.isEmpty() -> {
+                        val hasSearch = searchQuery.isNotBlank()
+                        MihomoEmptyState(
+                            title = if (hasSearch) "未找到匹配应用" else "暂无可显示的用户应用",
+                            description = if (hasSearch) {
+                                "请尝试调整搜索关键词，或开启「显示系统应用」后查找"
+                            } else {
+                                "当前设备未检测到第三方安装应用，可开启「显示系统应用」选择系统内置应用"
+                            },
+                            icon = MihomoIcons.Smartphone,
+                            actionLabel = if (!showSystemApps) "显示系统应用" else if (hasSearch) "清空搜索" else null,
+                            onAction = {
+                                if (!showSystemApps) {
+                                    showSystemApps = true
+                                } else if (hasSearch) {
+                                    searchQuery = ""
+                                }
+                            },
+                            modifier = Modifier.align(Alignment.TopCenter),
+                        )
+                    }
+
+                    else -> {
+                        MihomoSurfaceCard(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(bottom = 12.dp)
+                                .alpha(if (selectedMode == "all") 0.84f else 1f),
+                            contentPadding = PaddingValues(0.dp),
+                        ) {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                itemsIndexed(
+                                    items = filteredApps,
+                                    key = { _, app -> app.packageName },
+                                ) { index, app ->
+                                    val isChecked = selectedPackages.contains(app.packageName)
+                                    PerAppListRow(
+                                        app = app,
+                                        checked = isChecked,
+                                        iconPx = iconPx,
+                                        iconCache = iconCache,
+                                        showDivider = index < filteredApps.lastIndex,
+                                        onToggle = {
+                                            selectedPackages = if (isChecked) {
+                                                selectedPackages - app.packageName
+                                            } else {
+                                                selectedPackages + app.packageName
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         }
                     }

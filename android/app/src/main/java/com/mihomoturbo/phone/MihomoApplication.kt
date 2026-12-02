@@ -8,6 +8,7 @@ import com.mihomoturbo.phone.core.CoreBridge
 import com.mihomoturbo.phone.core.VaultKeyManager
 import com.mihomoturbo.phone.data.AppStateHolder
 import com.mihomoturbo.phone.data.CoreServiceController
+import com.mihomoturbo.phone.data.SharedPrefsAppearanceCache
 import com.mihomoturbo.phone.service.MihomoTileService
 import com.mihomoturbo.phone.service.MihomoVpnService
 import kotlinx.coroutines.CoroutineScope
@@ -61,6 +62,7 @@ class MihomoApplication : Application() {
             },
             serviceController = AndroidCoreServiceController(this),
             scope = appScope,
+            appearanceCache = SharedPrefsAppearanceCache(this),
         )
 
         // 后台异步启动核心初始化与快照加载，不阻塞主线程冷启动

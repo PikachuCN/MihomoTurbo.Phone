@@ -106,8 +106,9 @@ android {
 
     packaging {
         jniLibs {
-            // Android 15/16 16KB 内存页对齐要求未压缩直接映射 .so
-            useLegacyPackaging = false
+            // libmihomocore.so 已通过 build-core.ps1 强制 16KB ELF LOAD 对齐（Align=0x4000），
+            // 开启压缩打包在安装解压后兼容 Android 15/16，同时将 Release APK 从约 67.3 MB 压降至约 25.4 MB
+            useLegacyPackaging = true
         }
         resources {
             excludes += setOf(

@@ -6,9 +6,14 @@ import com.mihomoturbo.phone.core.CoreEvent
 import com.mihomoturbo.phone.core.CoreGateway
 import com.mihomoturbo.phone.core.CoreJson
 import com.mihomoturbo.phone.core.GeoDBStatus
+import com.mihomoturbo.phone.core.IdRequest
 import com.mihomoturbo.phone.core.InitResult
 import com.mihomoturbo.phone.core.MemoryStats
+import com.mihomoturbo.phone.core.MobileAppearanceConfig
 import com.mihomoturbo.phone.core.MobileConfig
+import com.mihomoturbo.phone.core.ProbeVPNRequest
+import com.mihomoturbo.phone.core.PromoteVPNPushedRoutesRequest
+import com.mihomoturbo.phone.core.PromoteVPNPushedRoutesResult
 import com.mihomoturbo.phone.core.ProxyDelayResult
 import com.mihomoturbo.phone.core.ProxyGroupView
 import com.mihomoturbo.phone.core.ProxyItemView
@@ -24,13 +29,31 @@ import com.mihomoturbo.phone.core.SelectProxyRequest
 import com.mihomoturbo.phone.core.SetModeRequest
 import com.mihomoturbo.phone.core.SubscriptionListResult
 import com.mihomoturbo.phone.core.SubscriptionSource
+import com.mihomoturbo.phone.core.SyncVPNPushedRoutesResult
 import com.mihomoturbo.phone.core.TestGroupDelayRequest
 import com.mihomoturbo.phone.core.TestNodeDelayRequest
 import com.mihomoturbo.phone.core.ToggleVPNRequest
+import com.mihomoturbo.phone.core.VPNProbeResult
+import com.mihomoturbo.phone.core.VPNProfileDetail
+import com.mihomoturbo.phone.core.VPNProfileRecord
 import com.mihomoturbo.phone.core.VPNProfileSummary
+import com.mihomoturbo.phone.core.VPNPushedState
+import com.mihomoturbo.phone.core.VPNRoutingConfig
 import com.mihomoturbo.phone.core.VPNRuntimeInfo
+import com.mihomoturbo.phone.core.VPNStaticRoute
 import com.mihomoturbo.phone.core.VPNStatusUpdate
 import com.mihomoturbo.phone.core.VaultKeyResult
+import com.mihomoturbo.phone.ui.theme.DEFAULT_SKIN_ID
+import com.mihomoturbo.phone.ui.theme.GLASS_PRESET_BALANCED
+import com.mihomoturbo.phone.ui.theme.GLASS_PRESET_CLEAR
+import com.mihomoturbo.phone.ui.theme.GLASS_PRESET_CUSTOM
+import com.mihomoturbo.phone.ui.theme.GLASS_PRESET_FROSTED
+import com.mihomoturbo.phone.ui.theme.SKIN_ID_AMBER
+import com.mihomoturbo.phone.ui.theme.SKIN_ID_AURORA
+import com.mihomoturbo.phone.ui.theme.SKIN_ID_EMERALD
+import com.mihomoturbo.phone.ui.theme.SURFACE_MATERIAL_GLASS
+import com.mihomoturbo.phone.ui.theme.SURFACE_MATERIAL_MICA
+import com.mihomoturbo.phone.ui.theme.SURFACE_MATERIAL_SOLID
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -38,7 +61,9 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
@@ -98,7 +123,7 @@ class AppStateHolderTest {
         holder.ensureInitialized()
         advanceUntilIdle()
 
-        // 1. 实时流量推送（验证 60 条上限与活跃连接/RSS 更新）
+        // 1. 实时流量推送（验证 60 条上限与活跃连接/Go 内存/PSS/RSS 更新）
         for (i in 1..65) {
             gateway.emit(
                 CoreEvent.ProxyTraffic(
@@ -108,6 +133,8 @@ class AppStateHolderTest {
                         downBps = i * 1024L,
                         activeConnections = i,
                         memoryRssBytes = 32_000_000L + i,
+                        memoryGoBytes = 18_000_000L + i,
+                        memoryPssBytes = if (i % 5 == 0) 24_000_000L + i else 0L,
                     ),
                 ),
             )
@@ -119,6 +146,29 @@ class AppStateHolderTest {
         assertEquals(65 * 1024L, afterTraffic.latestTraffic.downBps)
         assertEquals(65, afterTraffic.status.activeConnections)
         assertEquals(32_000_065L, afterTraffic.status.memoryStats.processRssBytes)
+        assertEquals(18_000_065L, afterTraffic.status.memoryStats.goRuntimeBytes)
+        assertEquals(24_000_065L, afterTraffic.status.memoryStats.processPssBytes)
+
+        // 当后续采样未刷新 PSS（memoryPssBytes=0）时，不应清空既有 processPssBytes
+        gateway.emit(
+            CoreEvent.ProxyTraffic(
+                ProxyTrafficSample(
+                    timestamp = "t-66",
+                    upBps = 200L,
+                    downBps = 4096L,
+                    activeConnections = 12,
+                    memoryRssBytes = 33_000_000L,
+                    memoryGoBytes = 19_500_000L,
+                    memoryPssBytes = 0L,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+
+        val afterPartialTraffic = holder.uiState.value
+        assertEquals(33_000_000L, afterPartialTraffic.status.memoryStats.processRssBytes)
+        assertEquals(19_500_000L, afterPartialTraffic.status.memoryStats.goRuntimeBytes)
+        assertEquals(24_000_065L, afterPartialTraffic.status.memoryStats.processPssBytes)
 
         // 2. VPN 状态推送（Tailscale authUrl 实时回传）
         gateway.emit(
@@ -227,6 +277,10 @@ class AppStateHolderTest {
         holder.optimizeMemory("manual")
         advanceUntilIdle()
         assertEquals("manual", holder.uiState.value.status.memoryStats.lastTrimReason)
+        assertEquals(16_000_000L, holder.uiState.value.status.memoryStats.goRuntimeBytes)
+        assertEquals(22_000_000L, holder.uiState.value.status.memoryStats.processPssBytes)
+        assertEquals(16_000_000L, holder.uiState.value.latestTraffic.memoryGoBytes)
+        assertEquals(22_000_000L, holder.uiState.value.latestTraffic.memoryPssBytes)
         assertNotNull(holder.uiState.value.toastEvent)
 
         // 清空实测峰值
@@ -265,10 +319,233 @@ class AppStateHolderTest {
         assertFalse(holder.uiState.value.vpns.first { it.id == "vpn-ts-1" }.enabled)
     }
 
+    @Test
+    fun syncAndPromoteVpnPushedRoutesAndStatusEventRefreshCachedPush() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val gateway = FakeCoreGateway()
+        val controller = FakeServiceController()
+        val holder = createHolder(gateway, controller, dispatcher)
+
+        holder.ensureInitialized()
+        advanceUntilIdle()
+
+        // 1. 主动拉取推送路由并自动刷新列表与状态
+        var syncCallbackResult: Result<SyncVPNPushedRoutesResult>? = null
+        holder.syncVpnPushedRoutes("vpn-ts-1") { syncCallbackResult = it }
+        advanceUntilIdle()
+
+        assertTrue(holder.uiState.value.syncingPushedVpnIds.isEmpty())
+        assertNotNull(syncCallbackResult)
+        assertTrue(syncCallbackResult!!.isSuccess)
+        assertEquals(listOf("172.20.0.0/16"), syncCallbackResult!!.getOrThrow().pushed.routes)
+        assertEquals(listOf("172.20.0.0/16"), holder.uiState.value.vpns.first().cachedPush?.routes)
+        assertEquals(3, holder.uiState.value.status.vpnRuleCount)
+        assertNotNull(holder.uiState.value.toastEvent)
+
+        // 2. 一键固化推送路由至静态路由表
+        var promoteCallbackResult: Result<PromoteVPNPushedRoutesResult>? = null
+        holder.promoteVpnPushedRoutes("vpn-ts-1", includeDns = true) { promoteCallbackResult = it }
+        advanceUntilIdle()
+
+        assertNotNull(promoteCallbackResult)
+        assertTrue(promoteCallbackResult!!.isSuccess)
+        assertEquals(1, promoteCallbackResult!!.getOrThrow().addedRoutes)
+        assertEquals(1, promoteCallbackResult!!.getOrThrow().addedDns)
+        assertTrue(gateway.lastPromoteIncludeDns == true)
+        assertEquals(
+            listOf("172.20.0.0/16"),
+            holder.uiState.value.vpns.first().routing.staticRoutes.map { it.cidr },
+        )
+
+        // 3. 被动收到 VPNStatusUpdate 且 pushedRoutes 变化时触发轻量 refreshVpnsInternal 同步缓存与冲突
+        val listCallsBefore = gateway.listVpnsCallCount
+        gateway.vpns[0] = gateway.vpns[0].copy(
+            cachedPush = VPNPushedState(routes = listOf("10.99.0.0/16"), dns = listOf("10.99.0.53")),
+            routingConflicts = listOf("检测到网段重叠"),
+        )
+        gateway.emit(
+            CoreEvent.VpnStatus(
+                VPNStatusUpdate(
+                    profileId = "vpn-ts-1",
+                    runtime = VPNRuntimeInfo(
+                        state = "connected",
+                        assignedIps = listOf("10.8.0.8/24"),
+                        pushedRoutes = listOf("10.99.0.0/16"),
+                        pushedDns = listOf("10.99.0.53"),
+                    ),
+                    timestamp = "2026-12-02T11:30:00Z",
+                ),
+            ),
+        )
+        advanceUntilIdle()
+
+        assertTrue(gateway.listVpnsCallCount > listCallsBefore)
+        val refreshedVpn = holder.uiState.value.vpns.first { it.id == "vpn-ts-1" }
+        assertEquals(listOf("10.99.0.0/16"), refreshedVpn.cachedPush?.routes)
+        assertEquals(listOf("检测到网段重叠"), refreshedVpn.routingConflicts)
+    }
+
+    @Test
+    fun probeVpnWakeModeShowsGuidanceWithoutFakeRtt() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val gateway = FakeCoreGateway()
+        val controller = FakeServiceController()
+        val holder = createHolder(gateway, controller, dispatcher)
+
+        holder.ensureInitialized()
+        advanceUntilIdle()
+
+        holder.probeVpn("vpn-ts-1")
+        advanceUntilIdle()
+
+        val toast = holder.uiState.value.toastEvent
+        assertNotNull(toast)
+        assertFalse(toast!!.isError)
+        assertTrue(toast.message.contains("ZeroTier 隧道已就绪"))
+        assertFalse(toast.message.contains("ms"))
+    }
+
+    @Test
+    fun appearanceCache_hydratesInitialFrameAndSyncsWithCore() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val gateway = FakeCoreGateway()
+        val controller = FakeServiceController()
+        val cachedAppearance = MobileAppearanceConfig(
+            activeSkinId = SKIN_ID_AURORA,
+            surfaceMaterial = SURFACE_MATERIAL_GLASS,
+            glassPreset = GLASS_PRESET_CLEAR,
+            scrimOpacity = 20,
+            glassTransparency = 72,
+            cardRadiusDp = 15,
+        )
+        val cache = FakeAppearanceSnapshotCache(initial = "dark" to cachedAppearance)
+
+        // Go 侧返回权威配置（emerald-depth / light）
+        gateway.config = MobileConfig(
+            themeMode = "light",
+            appearance = MobileAppearanceConfig(
+                activeSkinId = SKIN_ID_EMERALD,
+                surfaceMaterial = SURFACE_MATERIAL_MICA,
+                glassPreset = GLASS_PRESET_FROSTED,
+                scrimOpacity = 50,
+                glassTransparency = 32,
+                cardRadiusDp = 14,
+            ),
+        )
+
+        val holder = createHolder(gateway, controller, dispatcher, appearanceCache = cache)
+
+        // 冷启动初始化前应立即呈现缓存中的主题与皮肤防闪烁
+        assertEquals("dark", holder.uiState.value.config.themeMode)
+        assertEquals(cachedAppearance, holder.uiState.value.config.appearance)
+
+        holder.ensureInitialized()
+        advanceUntilIdle()
+
+        // 初始化后以 Go 侧 config.json 为权威并回写缓存
+        assertEquals("light", holder.uiState.value.config.themeMode)
+        assertEquals(SKIN_ID_EMERALD, holder.uiState.value.config.appearance.activeSkinId)
+        assertEquals("light", cache.lastSaved?.first)
+        assertEquals(SKIN_ID_EMERALD, cache.lastSaved?.second?.activeSkinId)
+    }
+
+    @Test
+    fun appearanceActions_handleSkinLinkageDebounceResetAndSkipRedundantCoreCalls() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val gateway = FakeCoreGateway()
+        val controller = FakeServiceController()
+        val cache = FakeAppearanceSnapshotCache()
+        val holder = createHolder(gateway, controller, dispatcher, appearanceCache = cache)
+
+        holder.ensureInitialized()
+        holder.startCoreFromService(tunFd = 18)
+        advanceUntilIdle()
+
+        val statusCallsBefore = gateway.getStatusCallCount
+        val tileSyncsBefore = controller.tileSyncCount
+        val reloadBefore = controller.reloadCount
+
+        // 1. 先切到纯色，再切非默认皮肤应自动升级液态玻璃并套用目标皮肤默认预设
+        holder.setSurfaceMaterial(SURFACE_MATERIAL_SOLID)
+        assertEquals(SURFACE_MATERIAL_SOLID, holder.uiState.value.config.appearance.surfaceMaterial)
+        advanceUntilIdle()
+
+        holder.selectSkin(SKIN_ID_AURORA)
+        assertEquals(SKIN_ID_AURORA, holder.uiState.value.config.appearance.activeSkinId)
+        assertEquals(SURFACE_MATERIAL_GLASS, holder.uiState.value.config.appearance.surfaceMaterial)
+        assertEquals(GLASS_PRESET_CLEAR, holder.uiState.value.config.appearance.glassPreset)
+        assertEquals(20, holder.uiState.value.config.appearance.scrimOpacity)
+        assertEquals(72, holder.uiState.value.config.appearance.glassTransparency)
+        advanceUntilIdle()
+        assertEquals(SKIN_ID_AURORA, gateway.config.appearance.activeSkinId)
+
+        // 2. 应用光学预设
+        holder.applyGlassPreset(GLASS_PRESET_FROSTED)
+        assertEquals(GLASS_PRESET_FROSTED, holder.uiState.value.config.appearance.glassPreset)
+        assertEquals(50, holder.uiState.value.config.appearance.scrimOpacity)
+        assertEquals(32, holder.uiState.value.config.appearance.glassTransparency)
+        advanceUntilIdle()
+
+        // 3. 滑块微调防抖：仅调圆角不改变 preset，拖动遮罩/通透度转 custom 且 220ms 合并为单次落盘
+        val saveCountBeforeDrag = gateway.saveConfigCallCount
+        holder.updateAppearanceTuning(cardRadiusDp = 16, commitImmediately = false)
+        assertEquals(16, holder.uiState.value.config.appearance.cardRadiusDp)
+        assertEquals(GLASS_PRESET_FROSTED, holder.uiState.value.config.appearance.glassPreset)
+        advanceTimeBy(100)
+        runCurrent()
+        assertEquals(saveCountBeforeDrag, gateway.saveConfigCallCount)
+
+        holder.updateAppearanceTuning(scrimOpacity = 40, commitImmediately = false)
+        assertEquals(40, holder.uiState.value.config.appearance.scrimOpacity)
+        assertEquals(GLASS_PRESET_CUSTOM, holder.uiState.value.config.appearance.glassPreset)
+        advanceTimeBy(120)
+        runCurrent()
+        assertEquals(saveCountBeforeDrag, gateway.saveConfigCallCount)
+
+        holder.updateAppearanceTuning(scrimOpacity = 46, glassTransparency = 64, commitImmediately = false)
+        assertEquals(46, holder.uiState.value.config.appearance.scrimOpacity)
+        assertEquals(64, holder.uiState.value.config.appearance.glassTransparency)
+        advanceTimeBy(AppStateHolder.APPEARANCE_DEBOUNCE_MS)
+        runCurrent()
+        assertEquals(saveCountBeforeDrag + 1, gateway.saveConfigCallCount)
+        assertEquals(46, gateway.config.appearance.scrimOpacity)
+        assertEquals(64, gateway.config.appearance.glassTransparency)
+        assertEquals(16, gateway.config.appearance.cardRadiusDp)
+
+        // 松手立即提交不应等待 220ms
+        holder.updateAppearanceTuning(scrimOpacity = 18, commitImmediately = true)
+        runCurrent()
+        assertEquals(saveCountBeforeDrag + 2, gateway.saveConfigCallCount)
+        assertEquals(18, gateway.config.appearance.scrimOpacity)
+
+        // 4. 仅切换主题模式走 saveConfig 时应跳过 GET_STATUS 与 syncTile
+        holder.setThemeMode("dark")
+        advanceUntilIdle()
+        assertEquals("dark", holder.uiState.value.config.themeMode)
+        assertEquals("dark", gateway.config.themeMode)
+
+        // 5. 一键恢复默认外观并弹出指定提示
+        holder.selectSkin(SKIN_ID_AMBER)
+        advanceUntilIdle()
+        holder.resetAppearance()
+        advanceUntilIdle()
+        assertEquals(MobileAppearanceConfig(), holder.uiState.value.config.appearance)
+        assertEquals(DEFAULT_SKIN_ID, gateway.config.appearance.activeSkinId)
+        assertEquals(GLASS_PRESET_BALANCED, gateway.config.appearance.glassPreset)
+        assertEquals("已恢复默认外观", holder.uiState.value.toastEvent?.message)
+        assertEquals(MobileAppearanceConfig(), cache.lastSaved?.second)
+
+        // 全程外观与主题变更均未触发多余的 GET_STATUS、reloadService 与 syncTile
+        assertEquals(statusCallsBefore, gateway.getStatusCallCount)
+        assertEquals(tileSyncsBefore, controller.tileSyncCount)
+        assertEquals(reloadBefore, controller.reloadCount)
+    }
+
     private fun createHolder(
         gateway: FakeCoreGateway,
         controller: FakeServiceController,
         dispatcher: kotlinx.coroutines.CoroutineDispatcher,
+        appearanceCache: AppearanceSnapshotCache? = null,
     ): AppStateHolder {
         return AppStateHolder(
             gateway = gateway,
@@ -278,7 +555,22 @@ class AppStateHolderTest {
             serviceController = controller,
             scope = TestScope(dispatcher),
             callbackDispatcher = dispatcher,
+            appearanceCache = appearanceCache,
         )
+    }
+
+    private class FakeAppearanceSnapshotCache(
+        initial: Pair<String, MobileAppearanceConfig>? = null,
+    ) : AppearanceSnapshotCache {
+        var lastSaved: Pair<String, MobileAppearanceConfig>? = initial
+        var saveCount: Int = 0
+
+        override fun load(): Pair<String, MobileAppearanceConfig>? = lastSaved
+
+        override fun save(themeMode: String, appearance: MobileAppearanceConfig) {
+            saveCount++
+            lastSaved = themeMode to appearance
+        }
     }
 
     private class FakeServiceController : CoreServiceController {
@@ -304,6 +596,10 @@ class AppStateHolderTest {
         override val events: SharedFlow<CoreEvent> = _events.asSharedFlow()
 
         var receivedMasterKeySize: Int = 0
+        var listVpnsCallCount: Int = 0
+        var saveConfigCallCount: Int = 0
+        var getStatusCallCount: Int = 0
+        var lastPromoteIncludeDns: Boolean? = null
         var config: MobileConfig = MobileConfig()
         var status: ProxyRuntimeStatus = ProxyRuntimeStatus(
             running = false,
@@ -406,9 +702,13 @@ class AppStateHolderTest {
 
         override suspend fun callRaw(method: String, payloadJson: String): String {
             return when (method) {
-                RpcMethods.GET_STATUS -> ok(ProxyRuntimeStatus.serializer(), status)
+                RpcMethods.GET_STATUS -> {
+                    getStatusCallCount++
+                    ok(ProxyRuntimeStatus.serializer(), status)
+                }
                 RpcMethods.GET_CONFIG -> ok(MobileConfig.serializer(), config)
                 RpcMethods.SAVE_CONFIG -> {
+                    saveConfigCallCount++
                     config = CoreJson.decodeFromString(MobileConfig.serializer(), payloadJson)
                     ok(MobileConfig.serializer(), config)
                 }
@@ -421,7 +721,10 @@ class AppStateHolderTest {
                         rawNodeCount = 2,
                     ),
                 )
-                RpcMethods.LIST_VPNS -> ok(ListSerializer(VPNProfileSummary.serializer()), vpns)
+                RpcMethods.LIST_VPNS -> {
+                    listVpnsCallCount++
+                    ok(ListSerializer(VPNProfileSummary.serializer()), vpns)
+                }
                 RpcMethods.GET_TRAFFIC_HISTORY -> ok(ListSerializer(ProxyTrafficSample.serializer()), emptyList())
                 RpcMethods.GET_LOGS -> ok(ListSerializer(ProxyLogEntry.serializer()), emptyList())
                 RpcMethods.CLEAR_LOGS -> ok(ClearLogsResult.serializer(), ClearLogsResult(cleared = true))
@@ -460,6 +763,8 @@ class AppStateHolderTest {
                 RpcMethods.OPTIMIZE_MEMORY -> {
                     val stats = MemoryStats(
                         processRssBytes = 28_000_000L,
+                        processPssBytes = 22_000_000L,
+                        goRuntimeBytes = 16_000_000L,
                         lastTrimReason = "manual",
                         freedBytesEstimate = 4 * 1024 * 1024L,
                     )
@@ -473,6 +778,83 @@ class AppStateHolderTest {
                     val updated = vpns[idx].copy(enabled = req.enabled)
                     vpns[idx] = updated
                     ok(VPNProfileSummary.serializer(), updated)
+                }
+                RpcMethods.PROBE_VPN -> {
+                    val req = CoreJson.decodeFromString(ProbeVPNRequest.serializer(), payloadJson)
+                    ok(
+                        VPNProbeResult.serializer(),
+                        VPNProbeResult(
+                            profileId = req.id,
+                            ok = true,
+                            mode = "wake",
+                            target = "100.100.100.100:80",
+                            rttMs = 1,
+                            message = "ZeroTier 隧道已就绪；未配置探活目标，填写网段内设备地址可测量真实延迟",
+                        ),
+                    )
+                }
+                RpcMethods.SYNC_VPN_PUSHED_ROUTES -> {
+                    val req = CoreJson.decodeFromString(IdRequest.serializer(), payloadJson)
+                    val pushed = VPNPushedState(
+                        assignedIps = listOf("10.8.0.6/24"),
+                        routes = listOf("172.20.0.0/16"),
+                        dns = listOf("172.20.0.53"),
+                        redirectGateway = false,
+                        updatedAt = "2026-12-02T11:20:00Z",
+                    )
+                    val idx = vpns.indexOfFirst { it.id == req.id }
+                    if (idx >= 0) {
+                        vpns[idx] = vpns[idx].copy(
+                            cachedPush = pushed,
+                            runtime = vpns[idx].runtime.copy(
+                                state = "connected",
+                                assignedIps = pushed.assignedIps,
+                                pushedRoutes = pushed.routes,
+                                pushedDns = pushed.dns,
+                            ),
+                        )
+                    }
+                    status = status.copy(vpnRuleCount = 3)
+                    ok(
+                        SyncVPNPushedRoutesResult.serializer(),
+                        SyncVPNPushedRoutesResult(
+                            profileId = req.id,
+                            pushed = pushed,
+                            changed = true,
+                            reloaded = true,
+                            detail = VPNProfileDetail(
+                                profile = VPNProfileRecord(id = req.id, name = "家庭 Tailscale", cachedPush = pushed),
+                            ),
+                            message = "已捕获服务端推送 1 条路由与 1 个 DNS，并已自动生效",
+                        ),
+                    )
+                }
+                RpcMethods.PROMOTE_VPN_PUSHED_ROUTES -> {
+                    val req = CoreJson.decodeFromString(PromoteVPNPushedRoutesRequest.serializer(), payloadJson)
+                    lastPromoteIncludeDns = req.includeDns
+                    val idx = vpns.indexOfFirst { it.id == req.id }
+                    val nextRouting = VPNRoutingConfig(
+                        intranetCidrs = listOf("172.20.0.0/16"),
+                        staticRoutes = listOf(
+                            VPNStaticRoute(cidr = "172.20.0.0/16", action = "vpn", enabled = true, note = "来自服务端推送"),
+                        ),
+                        intranetDns = if (req.includeDns) listOf("172.20.0.53") else emptyList(),
+                    )
+                    if (idx >= 0) {
+                        vpns[idx] = vpns[idx].copy(routing = nextRouting)
+                    }
+                    ok(
+                        PromoteVPNPushedRoutesResult.serializer(),
+                        PromoteVPNPushedRoutesResult(
+                            profileId = req.id,
+                            addedRoutes = 1,
+                            addedDns = if (req.includeDns) 1 else 0,
+                            detail = VPNProfileDetail(
+                                profile = VPNProfileRecord(id = req.id, name = "家庭 Tailscale", routing = nextRouting),
+                            ),
+                            message = "已固化 1 条静态路由与 1 个内网 DNS",
+                        ),
+                    )
                 }
                 else -> """{"ok":false,"error":"unhandled method $method"}"""
             }

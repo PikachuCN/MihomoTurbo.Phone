@@ -1,7 +1,10 @@
 package vpn
 
 import (
+	"fmt"
+	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +20,8 @@ var (
 	reZTNodeInitAuth  = regexp.MustCompile(`node\s+([0-9a-fA-F]{10})\s+initialized;\s*authorize this ID on network`)
 	reZTNodeInitPlain = regexp.MustCompile(`node\s+([0-9a-fA-F]{10})\s+initialized`)
 	reZTAuthURL       = regexp.MustCompile(`complete login at\s+(https?://[^\s"'<>]+)`)
+	reZTJoinedNetwork = regexp.MustCompile(`^(?:joined|updated)\s+network\s+[0-9a-fA-F]{16}\b.*addresses=\[(.*?)\]\s+routes=\[(.*?)\]`)
+	reCIDRToken       = regexp.MustCompile(`[0-9a-fA-F:.]+/\d{1,3}`)
 	reETRunning       = regexp.MustCompile(`instance\s+(\S+)\s+running`)
 	reETPeerEvent     = regexp.MustCompile(`^(peer_added|peer_removed):\s*(.+)$`)
 )
@@ -24,12 +29,13 @@ var (
 // StatusTracker consumes Mihomo log events and probe results to track real-time VPN tunnel state,
 // extracting Tailscale login URLs, ZeroTier 10-char Node IDs & SSO links, and EasyTier instance/peer updates.
 type StatusTracker struct {
-	mu       sync.RWMutex
-	byID     map[string]model.VPNRuntimeInfo
-	nameToID map[string]string
-	idToName map[string]string
-	lastEmit map[string]time.Time
-	onUpdate func(model.VPNStatusUpdate)
+	mu            sync.RWMutex
+	byID          map[string]model.VPNRuntimeInfo
+	nameToID      map[string]string
+	idToName      map[string]string
+	lastEmit      map[string]time.Time
+	onUpdate      func(model.VPNStatusUpdate)
+	onOpenVPNPush func(profileID string, push model.VPNPushedState)
 }
 
 // NewStatusTracker creates a thread-safe StatusTracker with an optional throttled update callback.
@@ -50,6 +56,13 @@ func (t *StatusTracker) SetOnUpdate(fn func(model.VPNStatusUpdate)) {
 	t.mu.Unlock()
 }
 
+// SetOnOpenVPNPush registers a callback invoked whenever an OpenVPN handshake complete log yields PUSH_REPLY state.
+func (t *StatusTracker) SetOnOpenVPNPush(fn func(profileID string, push model.VPNPushedState)) {
+	t.mu.Lock()
+	t.onOpenVPNPush = fn
+	t.mu.Unlock()
+}
+
 // SyncProfiles aligns tracked profile IDs and active runtime proxy names after profile save or core reload.
 func (t *StatusTracker) SyncProfiles(profiles []model.VPNProfileRecord, runtimeNames map[string]string, coreRunning bool) {
 	now := time.Now().Format(time.RFC3339)
@@ -62,8 +75,8 @@ func (t *StatusTracker) SyncProfiles(profiles []model.VPNProfileRecord, runtimeN
 
 	for _, p := range profiles {
 		validIDs[p.ID] = struct{}{}
-		cur := t.byID[p.ID]
-		prev := cur
+		cur := cloneRuntimeInfo(t.byID[p.ID])
+		prev := cloneRuntimeInfo(cur)
 
 		if !p.Enabled {
 			cur.State = model.VPNStateDisabled
@@ -71,11 +84,19 @@ func (t *StatusTracker) SyncProfiles(profiles []model.VPNProfileRecord, runtimeN
 			cur.AuthURL = ""
 			cur.EasyTierInstanceID = ""
 			cur.PeerSummary = ""
+			cur.AssignedIPs = nil
+			cur.PushedRoutes = nil
+			cur.PushedDNS = nil
+			cur.PushedRedirectGateway = false
 			cur.LastMessage = ""
 		} else if !coreRunning {
 			cur.State = model.VPNStateIdle
 			cur.RuntimeProxyName = ""
 			cur.AuthURL = ""
+			cur.AssignedIPs = nil
+			cur.PushedRoutes = nil
+			cur.PushedDNS = nil
+			cur.PushedRedirectGateway = false
 		} else {
 			rName := strings.TrimSpace(runtimeNames[p.ID])
 			if rName == "" {
@@ -93,12 +114,12 @@ func (t *StatusTracker) SyncProfiles(profiles []model.VPNProfileRecord, runtimeN
 			}
 		}
 
-		if cur != prev {
+		if !runtimeInfoEqual(cur, prev) {
 			cur.UpdatedAt = now
 			t.byID[p.ID] = cur
 			pending = append(pending, model.VPNStatusUpdate{
 				ProfileID: p.ID,
-				Runtime:   cur,
+				Runtime:   cloneRuntimeInfo(cur),
 				Timestamp: now,
 			})
 		} else if _, exists := t.byID[p.ID]; !exists {
@@ -133,21 +154,26 @@ func (t *StatusTracker) MarkStopped() {
 	t.idToName = make(map[string]string)
 	var pending []model.VPNStatusUpdate
 
-	for id, cur := range t.byID {
+	for id, raw := range t.byID {
+		cur := cloneRuntimeInfo(raw)
 		if cur.State == model.VPNStateDisabled {
 			continue
 		}
-		prev := cur
+		prev := cloneRuntimeInfo(cur)
 		cur.State = model.VPNStateIdle
 		cur.RuntimeProxyName = ""
 		cur.AuthURL = ""
 		cur.EasyTierInstanceID = ""
-		if cur != prev {
+		cur.AssignedIPs = nil
+		cur.PushedRoutes = nil
+		cur.PushedDNS = nil
+		cur.PushedRedirectGateway = false
+		if !runtimeInfoEqual(cur, prev) {
 			cur.UpdatedAt = now
 			t.byID[id] = cur
 			pending = append(pending, model.VPNStatusUpdate{
 				ProfileID: id,
-				Runtime:   cur,
+				Runtime:   cloneRuntimeInfo(cur),
 				Timestamp: now,
 			})
 		}
@@ -170,7 +196,7 @@ func (t *StatusTracker) ResetProfile(profileID string) {
 	}
 	now := time.Now().Format(time.RFC3339)
 	t.mu.Lock()
-	cur := t.byID[profileID]
+	cur := cloneRuntimeInfo(t.byID[profileID])
 	if cur.State != model.VPNStateDisabled {
 		cur.State = model.VPNStateIdle
 	}
@@ -178,6 +204,16 @@ func (t *StatusTracker) ResetProfile(profileID string) {
 	cur.ZeroTierNodeID = ""
 	cur.EasyTierInstanceID = ""
 	cur.PeerSummary = ""
+	cur.AssignedIPs = nil
+	cur.PushedRoutes = nil
+	cur.PushedDNS = nil
+	cur.PushedRedirectGateway = false
+	cur.LastProbeOK = false
+	cur.LastProbeMode = ""
+	cur.LastProbeRTTMs = 0
+	cur.LastProbeTarget = ""
+	cur.LastProbeError = ""
+	cur.LastProbeAt = ""
 	cur.LastMessage = "状态目录已重置，请重新连接并完成授权"
 	cur.UpdatedAt = now
 	t.byID[profileID] = cur
@@ -187,7 +223,37 @@ func (t *StatusTracker) ResetProfile(profileID string) {
 	if cb != nil {
 		cb(model.VPNStatusUpdate{
 			ProfileID: profileID,
-			Runtime:   cur,
+			Runtime:   cloneRuntimeInfo(cur),
+			Timestamp: now,
+		})
+	}
+}
+
+// RecordOpenVPNPush updates live runtime push fields after an explicit sync_vpn_pushed_routes handshake.
+func (t *StatusTracker) RecordOpenVPNPush(profileID string, push model.VPNPushedState) {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		return
+	}
+	norm := NormalizePushedState(push)
+	now := time.Now().Format(time.RFC3339)
+
+	t.mu.Lock()
+	cur := cloneRuntimeInfo(t.byID[profileID])
+	cur.AssignedIPs = append([]string(nil), norm.AssignedIPs...)
+	cur.PushedRoutes = append([]string(nil), norm.Routes...)
+	cur.PushedDNS = append([]string(nil), norm.DNS...)
+	cur.PushedRedirectGateway = norm.RedirectGateway
+	cur.LastMessage = formatOpenVPNHandshakeSummary(norm)
+	cur.UpdatedAt = now
+	t.byID[profileID] = cur
+	cb := t.onUpdate
+	t.mu.Unlock()
+
+	if cb != nil {
+		cb(model.VPNStatusUpdate{
+			ProfileID: profileID,
+			Runtime:   cloneRuntimeInfo(cur),
 			Timestamp: now,
 		})
 	}
@@ -206,15 +272,20 @@ func (t *StatusTracker) RecordProbe(profileID string, res model.VPNProbeResult) 
 	}
 
 	t.mu.Lock()
-	cur := t.byID[profileID]
+	cur := cloneRuntimeInfo(t.byID[profileID])
 	cur.LastProbeOK = res.OK
+	cur.LastProbeMode = res.Mode
 	cur.LastProbeRTTMs = res.RTTMs
 	cur.LastProbeTarget = res.Target
-	cur.LastProbeError = res.Error
 	cur.LastProbeAt = testedAt
+	if res.Mode == "wake" && !res.OK && cur.State == model.VPNStateAuthRequired {
+		cur.LastProbeError = ""
+	} else {
+		cur.LastProbeError = res.Error
+	}
 	if res.OK {
 		if cur.State == "" || cur.State == model.VPNStateIdle || cur.State == model.VPNStateConnecting || cur.State == model.VPNStateError {
-			if res.Mode != "wake" {
+			if res.Mode != "wake" || strings.Contains(res.Message, "已就绪") {
 				cur.State = model.VPNStateConnected
 			}
 		}
@@ -232,7 +303,7 @@ func (t *StatusTracker) RecordProbe(profileID string, res model.VPNProbeResult) 
 	if cb != nil {
 		cb(model.VPNStatusUpdate{
 			ProfileID: profileID,
-			Runtime:   cur,
+			Runtime:   cloneRuntimeInfo(cur),
 			Timestamp: now,
 		})
 	}
@@ -246,7 +317,7 @@ func (t *StatusTracker) Get(profileID string) model.VPNRuntimeInfo {
 	if !ok {
 		return model.VPNRuntimeInfo{State: model.VPNStateIdle}
 	}
-	return info
+	return cloneRuntimeInfo(info)
 }
 
 // Snapshot returns a copy of all tracked VPN runtime states keyed by profile ID.
@@ -255,7 +326,7 @@ func (t *StatusTracker) Snapshot() map[string]model.VPNRuntimeInfo {
 	defer t.mu.RUnlock()
 	out := make(map[string]model.VPNRuntimeInfo, len(t.byID))
 	for k, v := range t.byID {
-		out[k] = v
+		out[k] = cloneRuntimeInfo(v)
 	}
 	return out
 }
@@ -275,42 +346,55 @@ func (t *StatusTracker) ConsumeLog(level, payload string) {
 		return
 	}
 
-	cur := t.byID[profileID]
+	cur := cloneRuntimeInfo(t.byID[profileID])
 	if cur.RuntimeProxyName == "" && proxyName != "" {
 		cur.RuntimeProxyName = proxyName
 	}
-	prev := cur
+	prev := cloneRuntimeInfo(cur)
 
-	important := applyProtocolLog(&cur, tag, levelLower, body)
-	if cur == prev {
+	important, ovpnPush := applyProtocolLog(&cur, tag, levelLower, body)
+	changed := !runtimeInfoEqual(cur, prev)
+	if !changed && ovpnPush == nil {
 		t.mu.Unlock()
 		return
 	}
 
 	nowTime := time.Now()
 	now := nowTime.Format(time.RFC3339)
-	cur.UpdatedAt = now
-	t.byID[profileID] = cur
+	if changed {
+		cur.UpdatedAt = now
+		t.byID[profileID] = cur
+	}
 
-	shouldEmit := important || cur.State != prev.State || cur.AuthURL != prev.AuthURL || cur.ZeroTierNodeID != prev.ZeroTierNodeID
-	if !shouldEmit {
-		if last, ok := t.lastEmit[profileID]; !ok || nowTime.Sub(last) >= statusThrottleInterval {
-			shouldEmit = true
+	var cb func(model.VPNStatusUpdate)
+	if changed {
+		shouldEmit := important || cur.State != prev.State || cur.AuthURL != prev.AuthURL || cur.ZeroTierNodeID != prev.ZeroTierNodeID
+		if !shouldEmit {
+			if last, ok := t.lastEmit[profileID]; !ok || nowTime.Sub(last) >= statusThrottleInterval {
+				shouldEmit = true
+			}
+		}
+		if shouldEmit {
+			t.lastEmit[profileID] = nowTime
+			cb = t.onUpdate
 		}
 	}
-	var cb func(model.VPNStatusUpdate)
-	if shouldEmit {
-		t.lastEmit[profileID] = nowTime
-		cb = t.onUpdate
+	var pushCb func(string, model.VPNPushedState)
+	if ovpnPush != nil {
+		pushCb = t.onOpenVPNPush
 	}
+	emitRuntime := cloneRuntimeInfo(cur)
 	t.mu.Unlock()
 
 	if cb != nil {
 		cb(model.VPNStatusUpdate{
 			ProfileID: profileID,
-			Runtime:   cur,
+			Runtime:   emitRuntime,
 			Timestamp: now,
 		})
+	}
+	if pushCb != nil && ovpnPush != nil {
+		pushCb(profileID, *ovpnPush)
 	}
 }
 
@@ -339,10 +423,40 @@ func (t *StatusTracker) matchLogTargetLocked(payload string) (tag, proxyName, bo
 	return "", "", "", ""
 }
 
-func applyProtocolLog(cur *model.VPNRuntimeInfo, tag, level, body string) (important bool) {
+func applyProtocolLog(cur *model.VPNRuntimeInfo, tag, level, body string) (important bool, ovpnPush *model.VPNPushedState) {
 	lowerBody := strings.ToLower(body)
 
 	switch strings.ToLower(tag) {
+	case "openvpn":
+		if push, ok := ParseOpenVPNHandshakeLog(body); ok {
+			cur.State = model.VPNStateConnected
+			cur.AssignedIPs = append([]string(nil), push.AssignedIPs...)
+			cur.PushedRoutes = append([]string(nil), push.Routes...)
+			cur.PushedDNS = append([]string(nil), push.DNS...)
+			cur.PushedRedirectGateway = push.RedirectGateway
+			cur.LastMessage = formatOpenVPNHandshakeSummary(push)
+			return true, &push
+		}
+		if strings.Contains(lowerBody, "handshake complete") {
+			cur.State = model.VPNStateConnected
+			cur.LastMessage = "OpenVPN 隧道握手已完成"
+			return true, nil
+		}
+		if strings.Contains(lowerBody, "ping-restart timeout") || strings.Contains(lowerBody, "link closed") {
+			cur.State = model.VPNStateConnecting
+			cur.LastMessage = body
+			return true, nil
+		}
+		if level == "error" || strings.Contains(lowerBody, "auth_failed") {
+			cur.State = model.VPNStateError
+			cur.LastMessage = body
+			return true, nil
+		}
+		if level == "warning" || level == "warn" {
+			cur.LastMessage = body
+			return false, nil
+		}
+
 	case "tailscale":
 		if u := extractCleanURL(body); u != "" {
 			if strings.Contains(lowerBody, "auth") ||
@@ -353,7 +467,7 @@ func applyProtocolLog(cur *model.VPNRuntimeInfo, tag, level, body string) (impor
 				cur.State = model.VPNStateAuthRequired
 				cur.AuthURL = u
 				cur.LastMessage = "请在浏览器打开登录链接完成 Tailscale 设备授权"
-				return true
+				return true, nil
 			}
 		}
 		if strings.Contains(lowerBody, "startup complete") ||
@@ -364,21 +478,21 @@ func applyProtocolLog(cur *model.VPNRuntimeInfo, tag, level, body string) (impor
 			cur.State = model.VPNStateConnected
 			cur.AuthURL = ""
 			cur.LastMessage = "Tailscale 已连接就绪"
-			return true
+			return true, nil
 		}
 		if strings.Contains(lowerBody, "starting") || strings.Contains(lowerBody, "connecting") {
 			if cur.State != model.VPNStateConnected && cur.State != model.VPNStateAuthRequired {
 				cur.State = model.VPNStateConnecting
 			}
 			cur.LastMessage = body
-			return false
+			return false, nil
 		}
 		if level == "error" || strings.Contains(lowerBody, "failed") || strings.Contains(lowerBody, "expired") {
 			if level == "error" {
 				cur.State = model.VPNStateError
 			}
 			cur.LastMessage = body
-			return level == "error"
+			return level == "error", nil
 		}
 
 	case "zerotier":
@@ -388,47 +502,57 @@ func applyProtocolLog(cur *model.VPNRuntimeInfo, tag, level, body string) (impor
 				cur.State = model.VPNStateAuthRequired
 			}
 			cur.LastMessage = "节点已初始化，请复制 10 位节点 ID 前往 ZeroTier 控制台勾选授权"
-			return true
+			return true, nil
 		}
 		if m := reZTNodeInitPlain.FindStringSubmatch(body); len(m) == 2 {
 			cur.ZeroTierNodeID = strings.ToLower(m[1])
 			cur.LastMessage = "ZeroTier 节点已初始化"
-			return true
+			return true, nil
 		}
 		if m := reZTAuthURL.FindStringSubmatch(body); len(m) == 2 {
 			cur.AuthURL = trimTrailingURLPunct(m[1])
 			cur.State = model.VPNStateAuthRequired
 			cur.LastMessage = "ZeroTier 网络要求 SSO 登录，请在浏览器打开链接完成认证"
-			return true
+			return true, nil
+		}
+		if assignedIPs, routes, ok := parseZeroTierJoinedLog(body); ok {
+			cur.State = model.VPNStateConnected
+			cur.AuthURL = ""
+			cur.LastProbeError = ""
+			cur.AssignedIPs = assignedIPs
+			cur.PushedRoutes = routes
+			cur.LastMessage = formatZeroTierJoinedSummary(assignedIPs, routes)
+			return true, nil
 		}
 		if strings.Contains(lowerBody, "controller configuration accepted") ||
 			strings.Contains(lowerBody, "ad-hoc configuration created") {
 			cur.State = model.VPNStateConnected
 			cur.AuthURL = ""
+			cur.LastProbeError = ""
 			cur.LastMessage = "ZeroTier 网络配置已授权生效"
-			return true
+			return true, nil
 		}
 		if strings.Contains(lowerBody, "is online via") {
 			if cur.State != model.VPNStateAuthRequired {
 				cur.State = model.VPNStateConnected
 			}
 			cur.LastMessage = body
-			return true
+			return true, nil
 		}
 		if strings.Contains(lowerBody, "access denied") {
 			cur.State = model.VPNStateError
 			cur.LastMessage = "ZeroTier 网络拒绝访问，请确认节点 ID 已在控制台授权"
-			return true
+			return true, nil
 		}
 		if strings.Contains(lowerBody, "not found") || strings.Contains(lowerBody, "was left") || strings.Contains(lowerBody, "apply network configuration") {
 			cur.State = model.VPNStateError
 			cur.LastMessage = body
-			return true
+			return true, nil
 		}
 		if strings.Contains(lowerBody, "is offline") {
 			cur.State = model.VPNStateConnecting
 			cur.LastMessage = "ZeroTier 节点暂时离线，正在重连"
-			return true
+			return true, nil
 		}
 
 	case "easytier":
@@ -436,7 +560,7 @@ func applyProtocolLog(cur *model.VPNRuntimeInfo, tag, level, body string) (impor
 			cur.EasyTierInstanceID = m[1]
 			cur.State = model.VPNStateConnected
 			cur.LastMessage = "EasyTier 组网实例运行中"
-			return true
+			return true, nil
 		}
 		if m := reETPeerEvent.FindStringSubmatch(body); len(m) == 3 {
 			kind := m[1]
@@ -450,37 +574,152 @@ func applyProtocolLog(cur *model.VPNRuntimeInfo, tag, level, body string) (impor
 				cur.PeerSummary = "节点断开: " + detail
 			}
 			cur.LastMessage = body
-			return false
+			return false, nil
 		}
 		if strings.Contains(lowerBody, "start failed") {
 			cur.State = model.VPNStateError
 			cur.LastMessage = body
-			return true
+			return true, nil
 		}
 		if strings.Contains(lowerBody, "restarting") || strings.Contains(lowerBody, "instance stopped") {
 			cur.State = model.VPNStateConnecting
 			cur.LastMessage = body
-			return true
+			return true, nil
 		}
 
 	default:
 		if strings.Contains(lowerBody, "handshake complete") {
 			cur.State = model.VPNStateConnected
 			cur.LastMessage = "隧道握手已完成"
-			return true
+			return true, nil
 		}
 		if level == "error" {
 			cur.State = model.VPNStateError
 			cur.LastMessage = body
-			return true
+			return true, nil
 		}
 		if level == "warning" || level == "warn" {
 			cur.LastMessage = body
-			return false
+			return false, nil
 		}
 	}
 
-	return false
+	return false, nil
+}
+
+func parseZeroTierJoinedLog(body string) (assignedIPs []string, routes []string, ok bool) {
+	m := reZTJoinedNetwork.FindStringSubmatch(body)
+	if len(m) != 3 {
+		return nil, nil, false
+	}
+
+	seenAssigned := make(map[string]struct{})
+	seenRoutes := make(map[string]struct{})
+	addRoute := func(p netip.Prefix) {
+		if !p.IsValid() || p.Bits() == 0 {
+			return
+		}
+		masked := p.Masked().String()
+		if _, exists := seenRoutes[masked]; exists {
+			return
+		}
+		seenRoutes[masked] = struct{}{}
+		routes = append(routes, masked)
+	}
+
+	for _, tok := range reCIDRToken.FindAllString(m[1], -1) {
+		p, err := netip.ParsePrefix(tok)
+		if err != nil || !p.IsValid() {
+			continue
+		}
+		s := p.String()
+		if _, exists := seenAssigned[s]; !exists {
+			seenAssigned[s] = struct{}{}
+			assignedIPs = append(assignedIPs, s)
+		}
+		if p.Bits() > 0 && p.Bits() < p.Addr().BitLen() {
+			addRoute(p)
+		}
+	}
+
+	for _, tok := range reCIDRToken.FindAllString(m[2], -1) {
+		p, err := netip.ParsePrefix(tok)
+		if err != nil || !p.IsValid() {
+			continue
+		}
+		addRoute(p)
+	}
+
+	return assignedIPs, routes, true
+}
+
+func formatZeroTierJoinedSummary(assignedIPs, routes []string) string {
+	parts := make([]string, 0, 2)
+	if len(assignedIPs) > 0 {
+		parts = append(parts, "分配 IP "+assignedIPs[0])
+	}
+	if len(routes) > 0 {
+		parts = append(parts, fmt.Sprintf("托管 %d 条网段", len(routes)))
+	}
+	if len(parts) == 0 {
+		return "ZeroTier 已连接就绪"
+	}
+	return "ZeroTier 已连接（" + strings.Join(parts, "，") + "）"
+}
+
+func formatOpenVPNHandshakeSummary(push model.VPNPushedState) string {
+	parts := make([]string, 0, 4)
+	if len(push.AssignedIPs) > 0 {
+		parts = append(parts, "分配 IP "+push.AssignedIPs[0])
+	}
+	if len(push.Routes) > 0 {
+		parts = append(parts, fmt.Sprintf("推送 %d 条路由", len(push.Routes)))
+	}
+	if len(push.DNS) > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个 DNS", len(push.DNS)))
+	}
+	if push.RedirectGateway {
+		parts = append(parts, "服务端建议全局接管")
+	}
+	if len(parts) == 0 {
+		return "OpenVPN 已连接就绪"
+	}
+	return "OpenVPN 已连接（" + strings.Join(parts, "，") + "）"
+}
+
+func cloneRuntimeInfo(in model.VPNRuntimeInfo) model.VPNRuntimeInfo {
+	out := in
+	if in.AssignedIPs != nil {
+		out.AssignedIPs = append([]string(nil), in.AssignedIPs...)
+	}
+	if in.PushedRoutes != nil {
+		out.PushedRoutes = append([]string(nil), in.PushedRoutes...)
+	}
+	if in.PushedDNS != nil {
+		out.PushedDNS = append([]string(nil), in.PushedDNS...)
+	}
+	return out
+}
+
+func runtimeInfoEqual(a, b model.VPNRuntimeInfo) bool {
+	return a.State == b.State &&
+		a.RuntimeProxyName == b.RuntimeProxyName &&
+		a.AuthURL == b.AuthURL &&
+		a.ZeroTierNodeID == b.ZeroTierNodeID &&
+		a.EasyTierInstanceID == b.EasyTierInstanceID &&
+		a.PeerSummary == b.PeerSummary &&
+		a.PushedRedirectGateway == b.PushedRedirectGateway &&
+		a.LastMessage == b.LastMessage &&
+		a.LastProbeOK == b.LastProbeOK &&
+		a.LastProbeMode == b.LastProbeMode &&
+		a.LastProbeRTTMs == b.LastProbeRTTMs &&
+		a.LastProbeTarget == b.LastProbeTarget &&
+		a.LastProbeError == b.LastProbeError &&
+		a.LastProbeAt == b.LastProbeAt &&
+		a.UpdatedAt == b.UpdatedAt &&
+		slices.Equal(a.AssignedIPs, b.AssignedIPs) &&
+		slices.Equal(a.PushedRoutes, b.PushedRoutes) &&
+		slices.Equal(a.PushedDNS, b.PushedDNS)
 }
 
 func extractCleanURL(s string) string {

@@ -157,7 +157,7 @@ func probeTCP(ctx context.Context, proxy C.Proxy, target string, testedAt string
 	elapsed := int(time.Since(start).Milliseconds())
 	if dialErr != nil {
 		res.RTTMs = elapsed
-		res.Error = dialErr.Error()
+		res.Error = formatProbeError(proxy.Type(), target, dialErr)
 		res.Message = fmt.Sprintf("内网 TCP 探活失败 (%s)", target)
 		return res
 	}
@@ -201,7 +201,7 @@ func probeHTTP(ctx context.Context, proxy C.Proxy, target string, timeout time.D
 	elapsed := int(time.Since(start).Milliseconds())
 	if doErr != nil {
 		res.RTTMs = elapsed
-		res.Error = doErr.Error()
+		res.Error = formatProbeError(proxy.Type(), target, doErr)
 		res.Message = fmt.Sprintf("HTTP 探活失败 (%s)", target)
 		return res
 	}
@@ -234,35 +234,153 @@ func probeWakeOverlay(ctx context.Context, proxy C.Proxy, testedAt string) model
 		TestedAt: testedAt,
 	}
 	meta, _ := buildTCPMetadata(wakeTarget)
-	start := time.Now()
 	conn, err := dialTCPGuarded(ctx, proxy, meta)
-	elapsed := int(time.Since(start).Milliseconds())
-	if elapsed < 1 {
-		elapsed = 1
-	}
-	res.RTTMs = elapsed
 	if err == nil {
 		forceCloseConn(conn)
 		res.OK = true
-		res.Message = "组网隧道已唤醒并就绪"
+		res.Message = formatWakeReadyMessage(proxy.Type())
+		return res
+	}
+
+	return classifyWakeOverlayError(proxy.Type(), res, err)
+}
+
+func classifyWakeOverlayError(tp C.AdapterType, res model.VPNProbeResult, err error) model.VPNProbeResult {
+	if err == nil {
+		res.OK = true
+		res.Error = ""
+		res.RTTMs = 0
+		res.Message = formatWakeReadyMessage(tp)
 		return res
 	}
 
 	lower := strings.ToLower(err.Error())
+	// ZeroTier's ValidateDestination only runs after controller config, managed addresses,
+	// and IP stack are all up, so an "outside ZeroTier managed routes" or IPv4-absent rejection
+	// against the dummy wake address proves the ZeroTier tunnel is already online and ready.
+	if strings.Contains(lower, "outside zerotier managed routes") ||
+		strings.Contains(lower, "zerotier network has no managed ipv4 address") {
+		res.OK = true
+		res.Error = ""
+		res.RTTMs = 0
+		res.Message = formatWakeReadyMessage(C.ZeroTier)
+		return res
+	}
+
+	if tp == C.ZeroTier || strings.Contains(lower, "zerotier") {
+		if translated, matched := translateZeroTierProbeError(lower, ""); matched {
+			res.OK = false
+			res.RTTMs = 0
+			res.Error = translated
+			res.Message = translated
+			return res
+		}
+	}
+
 	if strings.Contains(lower, "connection refused") ||
 		strings.Contains(lower, "no route") ||
 		strings.Contains(lower, "unreachable") ||
-		strings.Contains(lower, "not found") ||
-		strings.Contains(lower, "reset by peer") {
+		strings.Contains(lower, "reset by peer") ||
+		(strings.Contains(lower, "not found") && !strings.Contains(lower, "network not found")) {
 		res.OK = true
-		res.Message = "已触发组网隧道唤醒；建议填写内网探活目标（如 10.0.0.1:22）以精确测量延迟"
+		res.Error = ""
+		res.RTTMs = 0
+		res.Message = formatWakeTriggeredMessage(tp)
+		return res
+	}
+
+	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(lower, "deadline exceeded") {
+		res.OK = false
+		res.RTTMs = 0
+		res.Error = formatWakeTimeoutMessage(tp)
+		res.Message = res.Error
 		return res
 	}
 
 	res.OK = false
-	res.Error = err.Error()
+	res.RTTMs = 0
+	res.Error = formatProbeError(tp, "", err)
 	res.Message = "已触发隧道启动，请查看卡片授权提示或日志（如需测通内网请填写探活目标）"
 	return res
+}
+
+func formatWakeReadyMessage(tp C.AdapterType) string {
+	switch tp {
+	case C.ZeroTier:
+		return "ZeroTier 隧道已就绪；未配置探活目标，填写网段内设备地址可测量真实延迟"
+	case C.Tailscale:
+		return "Tailscale 隧道已就绪；未配置探活目标，填写组网内设备地址可测量真实延迟"
+	case C.EasyTier:
+		return "EasyTier 隧道已就绪；未配置探活目标，填写组网内设备地址可测量真实延迟"
+	default:
+		return "组网隧道已唤醒并就绪；填写内网探活目标可测量真实延迟"
+	}
+}
+
+func formatWakeTriggeredMessage(tp C.AdapterType) string {
+	switch tp {
+	case C.ZeroTier:
+		return "ZeroTier 隧道已唤醒；未配置探活目标，填写网段内设备地址可测量真实延迟"
+	case C.Tailscale:
+		return "Tailscale 隧道已唤醒；未配置探活目标，填写组网内设备地址可测量真实延迟"
+	case C.EasyTier:
+		return "EasyTier 隧道已唤醒；未配置探活目标，填写组网内设备地址可测量真实延迟"
+	default:
+		return "已触发组网隧道唤醒；填写内网探活目标可测量真实延迟"
+	}
+}
+
+func formatWakeTimeoutMessage(tp C.AdapterType) string {
+	switch tp {
+	case C.ZeroTier:
+		return "ZeroTier 握手等待超时，请确认节点 ID 已在控制台勾选授权且网络畅通"
+	case C.Tailscale:
+		return "Tailscale 唤醒等待超时，请打开授权链接完成登录或确认网络畅通"
+	case C.EasyTier:
+		return "EasyTier 唤醒等待超时，请检查引导节点连通性与网络密钥"
+	default:
+		return "隧道唤醒等待超时，请检查网络连接或授权状态后重试"
+	}
+}
+
+func formatProbeError(tp C.AdapterType, target string, err error) string {
+	if err == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(err.Error())
+	lower := strings.ToLower(raw)
+	if tp == C.ZeroTier || strings.Contains(lower, "zerotier") {
+		if translated, ok := translateZeroTierProbeError(lower, target); ok {
+			return translated
+		}
+	}
+	return raw
+}
+
+func translateZeroTierProbeError(lower, target string) (string, bool) {
+	switch {
+	case strings.Contains(lower, "outside zerotier managed routes"):
+		if target != "" {
+			return fmt.Sprintf("目标 %s 不在 ZeroTier 托管路由网段内，请核对控制台 Managed Routes 或更换探活目标", target), true
+		}
+		return "目标地址不在 ZeroTier 托管路由网段内，请核对控制台 Managed Routes 或更换探活目标", true
+	case strings.Contains(lower, "zerotier network access denied") || strings.Contains(lower, "access denied"):
+		return "ZeroTier 网络拒绝访问，请复制节点 ID 前往控制台勾选授权", true
+	case strings.Contains(lower, "zerotier network not found") || strings.Contains(lower, "unsupported zerotier ad-hoc network id"):
+		return "未找到该 ZeroTier 网络，请核对 16 位网络 ID 是否正确", true
+	case strings.Contains(lower, "zerotier network was left"):
+		return "本节点已退出该 ZeroTier 网络，请重新连接", true
+	case strings.Contains(lower, "zerotier network authentication required"):
+		return "ZeroTier 网络需要浏览器 SSO 登录认证，请打开授权链接完成登录", true
+	case strings.Contains(lower, "assigned no managed addresses"):
+		return "ZeroTier 控制器尚未为本节点分配内网 IP，请检查控制台 IP 自动分配设置", true
+	case strings.Contains(lower, "zerotier network has no managed ipv4 address"):
+		return "ZeroTier 网络未分配 IPv4 地址，请检查控制台配置或改用 IPv6 探活目标", true
+	case strings.Contains(lower, "zerotier core is not ready") || strings.Contains(lower, "zerotier stack is not ready"):
+		return "ZeroTier 隧道正在初始化，请稍候重试", true
+	default:
+		return "", false
+	}
 }
 
 func buildTCPMetadata(addr string) (*C.Metadata, error) {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/metacubex/mihomo/component/proxydialer"
 
 	"mihomoturbo-phone/core/model"
 	"mihomoturbo-phone/core/proxycore"
@@ -102,6 +105,11 @@ type App struct {
 	cbMu      sync.RWMutex
 	emitFn    func(eventType, payloadJSON string)
 	protectFn func(fd int) bool
+
+	pushReloadMu    sync.Mutex
+	pushReloadTimer *time.Timer
+	pushReloadDelay time.Duration
+	ovpnPushFetcher func(ctx context.Context, profile model.VPNProfileRecord, secrets vpn.VPNSecretBundle, dialFn func(ctx context.Context, network, addr string) (net.Conn, error)) (model.VPNPushedState, error)
 }
 
 // NewApp creates an uninitialized App instance. Call Init(...) before invoking business methods.
@@ -218,6 +226,7 @@ func (a *App) Init(dataDir, bundledGeoPath string, vaultMasterKey []byte) (InitR
 	}
 
 	// Switching dataDir (mainly in tests): stop previous manager cleanly first.
+	a.cancelDebouncedPushReload()
 	if a.manager != nil {
 		_, _ = a.manager.Stop()
 	}
@@ -258,6 +267,7 @@ func (a *App) Init(dataDir, bundledGeoPath string, vaultMasterKey []byte) (InitR
 	vpnTracker := vpn.NewStatusTracker(func(upd model.VPNStatusUpdate) {
 		a.Emit(EventVPNStatus, upd)
 	})
+	vpnTracker.SetOnOpenVPNPush(a.handlePassiveOpenVPNPush)
 
 	cfg := st.GetConfig()
 	mgr := proxycore.NewManager(homeDir, cfg)
@@ -391,6 +401,7 @@ func (a *App) StartCore(ctx context.Context, tunFd int) (model.ProxyRuntimeStatu
 
 // StopCore stops the embedded Mihomo proxy core cleanly.
 func (a *App) StopCore() (model.ProxyRuntimeStatus, error) {
+	a.cancelDebouncedPushReload()
 	a.mu.RLock()
 	mgr := a.manager
 	initOK := a.initialized
@@ -572,6 +583,10 @@ func (a *App) dispatchInternal(method, payloadJSON string) (any, error) {
 		return a.handleImportVPNOpenVPN(payloadJSON)
 	case "import_vpn_yaml":
 		return a.handleImportVPNYAML(payloadJSON)
+	case "sync_vpn_pushed_routes":
+		return a.handleSyncVPNPushedRoutes(payloadJSON)
+	case "promote_vpn_pushed_routes":
+		return a.handlePromoteVPNPushedRoutes(payloadJSON)
 
 	// Config, telemetry, connections, logs, GeoIP
 	case "get_config":
@@ -1244,9 +1259,10 @@ func (a *App) handleListVPNs() ([]model.VPNProfileSummary, error) {
 	a.mu.RUnlock()
 
 	profiles := vs.List()
+	conflictsByID := vpn.DetectRoutingConflicts(profiles)
 	out := make([]model.VPNProfileSummary, 0, len(profiles))
 	for _, rec := range profiles {
-		out = append(out, buildVPNSummary(rec, vv, vt))
+		out = append(out, buildVPNSummary(rec, vv, vt, conflictsByID[rec.ID]))
 	}
 	return out, nil
 }
@@ -1365,7 +1381,8 @@ func (a *App) handleToggleVPN(payloadJSON string) (model.VPNProfileSummary, erro
 	vt.SyncProfiles(vs.List(), mgr.VPNRuntimeNames(), mgr.IsRunning())
 	_ = a.reloadOrStopIfEmpty(context.Background())
 
-	return buildVPNSummary(updated, vv, vt), nil
+	conflictsByID := vpn.DetectRoutingConflicts(vs.List())
+	return buildVPNSummary(updated, vv, vt, conflictsByID[updated.ID]), nil
 }
 
 func (a *App) handleDeleteVPN(payloadJSON string) (map[string]any, error) {
@@ -1458,6 +1475,7 @@ func (a *App) handleProbeVPN(payloadJSON string) (model.VPNProbeResult, error) {
 				if proxy, found := mgr.GetRuntimeProxy(runtimeName); found {
 					res = vpn.ProbeProxy(context.Background(), proxy, probeCfg)
 					res.ProfileID = id
+					res = reconcileWakeAuthProbeResult(res, vt.Get(id))
 					vt.RecordProbe(id, res)
 					return res, nil
 				}
@@ -1467,8 +1485,27 @@ func (a *App) handleProbeVPN(payloadJSON string) (model.VPNProbeResult, error) {
 
 	secrets, _ := vv.Get(id)
 	res = vpn.ProbeProfileIsolated(context.Background(), rec, secrets, probeCfg)
+	res = reconcileWakeAuthProbeResult(res, vt.Get(id))
 	vt.RecordProbe(id, res)
 	return res, nil
+}
+
+func reconcileWakeAuthProbeResult(res model.VPNProbeResult, rt model.VPNRuntimeInfo) model.VPNProbeResult {
+	if res.Mode != "wake" || res.OK || rt.State != model.VPNStateAuthRequired {
+		return res
+	}
+	res.OK = true
+	res.Error = ""
+	res.RTTMs = 0
+	switch {
+	case strings.TrimSpace(rt.AuthURL) != "":
+		res.Message = "已唤醒隧道，请点击卡片上的授权链接在浏览器完成登录"
+	case strings.TrimSpace(rt.ZeroTierNodeID) != "":
+		res.Message = fmt.Sprintf("已唤醒 ZeroTier 节点（%s），请复制节点 ID 前往控制台勾选授权", rt.ZeroTierNodeID)
+	default:
+		res.Message = "已唤醒隧道，请按卡片提示完成设备授权"
+	}
+	return res
 }
 
 func (a *App) handleResetVPNState(payloadJSON string) (map[string]any, error) {
@@ -1538,16 +1575,51 @@ func (a *App) handlePreviewVPNYAML(payloadJSON string) (model.VPNYAMLPreview, er
 	}
 
 	a.mu.RLock()
+	vs := a.vpnStore
 	vv := a.vpnVault
 	a.mu.RUnlock()
 
 	rec := input.ToRecord()
 	var existingSecrets vpn.VPNSecretBundle
-	if id := strings.TrimSpace(rec.ID); id != "" && vv != nil {
-		existingSecrets, _ = vv.Get(id)
+	if id := strings.TrimSpace(rec.ID); id != "" {
+		if vv != nil {
+			existingSecrets, _ = vv.Get(id)
+		}
+		if vs != nil && rec.CachedPush == nil {
+			if existingRec, ok := vs.Get(id); ok && existingRec.Protocol == model.NormalizeVPNProtocol(rec.Protocol) {
+				rec.CachedPush = existingRec.CachedPush
+			}
+		}
 	}
 	mergedSecrets := vpn.MergeSecrets(existingSecrets, input.Secrets)
-	return vpn.RenderYAMLPreview(rec, mergedSecrets, wrapper.RevealSecrets), nil
+	preview := vpn.RenderYAMLPreview(rec, mergedSecrets, wrapper.RevealSecrets)
+
+	if vs != nil {
+		draft := rec
+		if strings.TrimSpace(draft.ID) == "" {
+			draft.ID = "__preview_draft__"
+		}
+		if err := vpn.NormalizeProfileRecord(&draft); err == nil {
+			existing := vs.List()
+			sim := make([]model.VPNProfileRecord, 0, len(existing)+1)
+			replaced := false
+			for _, p := range existing {
+				if p.ID == draft.ID {
+					sim = append(sim, draft)
+					replaced = true
+				} else {
+					sim = append(sim, p)
+				}
+			}
+			if !replaced {
+				sim = append(sim, draft)
+			}
+			if cMap := vpn.DetectRoutingConflicts(sim); len(cMap[draft.ID]) > 0 {
+				preview.Conflicts = cMap[draft.ID]
+			}
+		}
+	}
+	return preview, nil
 }
 
 func (a *App) handleImportVPNWireGuard(payloadJSON string) (model.VPNImportResult, error) {
@@ -1587,7 +1659,340 @@ func (a *App) handleImportVPNYAML(payloadJSON string) (model.VPNImportResult, er
 	return vpn.ImportMihomoYAML(req.Content)
 }
 
-func buildVPNSummary(rec model.VPNProfileRecord, vv *vpn.SecretVault, vt *vpn.StatusTracker) model.VPNProfileSummary {
+func (a *App) handleSyncVPNPushedRoutes(payloadJSON string) (model.SyncVPNPushedRoutesResult, error) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decodePayload(payloadJSON, &req); err != nil {
+		return model.SyncVPNPushedRoutesResult{}, err
+	}
+	id := strings.TrimSpace(req.ID)
+	if id == "" {
+		return model.SyncVPNPushedRoutesResult{}, errors.New("VPN 配置 ID 不能为空")
+	}
+
+	a.mu.RLock()
+	vs := a.vpnStore
+	vv := a.vpnVault
+	vt := a.vpnTracker
+	mgr := a.manager
+	fetcher := a.ovpnPushFetcher
+	a.mu.RUnlock()
+
+	rec, ok := vs.Get(id)
+	if !ok {
+		return model.SyncVPNPushedRoutesResult{}, fmt.Errorf("未找到 ID 为 %q 的 VPN 配置", id)
+	}
+	if rec.Protocol != model.VPNProtocolOpenVPN {
+		return model.SyncVPNPushedRoutesResult{}, errors.New("仅 OpenVPN 协议支持拉取服务端推送路由")
+	}
+
+	secrets, _ := vv.Get(id)
+	var dialFn func(ctx context.Context, network, addr string) (net.Conn, error)
+	if dp := strings.TrimSpace(rec.Routing.DialerProxy); dp != "" && !strings.EqualFold(dp, "DIRECT") {
+		if mgr != nil && mgr.IsRunning() {
+			proxy, found := mgr.GetRuntimeProxy(dp)
+			if !found {
+				return model.SyncVPNPushedRoutesResult{}, fmt.Errorf("前置拨号代理 %q 未在当前运行配置中找到", dp)
+			}
+			dialFn = proxydialer.New(proxy, true).DialContext
+		}
+	}
+
+	if fetcher == nil {
+		fetcher = vpn.FetchOpenVPNPush
+	}
+	pushed, err := fetcher(context.Background(), rec, secrets, dialFn)
+	if err != nil {
+		return model.SyncVPNPushedRoutesResult{}, err
+	}
+	pushed = vpn.NormalizePushedState(pushed)
+	if pushed.UpdatedAt == "" {
+		pushed.UpdatedAt = time.Now().Format(time.RFC3339)
+	}
+
+	routingChanged := vpn.PushedRoutingDiffers(
+		rec.CachedPush,
+		pushed,
+		vpn.EffectiveAcceptPushedRoutes(rec),
+		vpn.EffectiveAcceptPushedDNS(rec),
+	)
+	changed, updatedRec, err := vs.UpdateCachedPush(id, pushed)
+	if err != nil {
+		return model.SyncVPNPushedRoutesResult{}, err
+	}
+
+	if vt != nil {
+		vt.RecordOpenVPNPush(id, pushed)
+	}
+
+	reloaded := false
+	reloadWarn := ""
+	if routingChanged && updatedRec.Enabled && mgr != nil && mgr.IsRunning() {
+		reloadWarn = a.reloadIfRunning(context.Background())
+		if reloadWarn == "" {
+			reloaded = true
+		}
+	}
+
+	msg := formatSyncPushedMessage(pushed, updatedRec, changed, reloaded, reloadWarn, mgr != nil && mgr.IsRunning())
+	detail := model.VPNProfileDetail{
+		Profile:    updatedRec,
+		SecretMask: vv.HasSecretFlags(id),
+		Runtime:    vt.Get(id),
+	}
+	return model.SyncVPNPushedRoutesResult{
+		ProfileID: id,
+		Pushed:    pushed,
+		Changed:   changed,
+		Reloaded:  reloaded,
+		Detail:    detail,
+		Message:   msg,
+	}, nil
+}
+
+func formatSyncPushedMessage(
+	pushed model.VPNPushedState,
+	rec model.VPNProfileRecord,
+	changed bool,
+	reloaded bool,
+	reloadWarn string,
+	coreRunning bool,
+) string {
+	routeN := len(pushed.Routes)
+	dnsN := len(pushed.DNS)
+	if routeN == 0 && dnsN == 0 {
+		if pushed.RedirectGateway {
+			return "握手成功，服务端推送了全局网关重定向（无独立子网路由）；如需全部流量走此隧道请手动切换为「全局接管」"
+		}
+		if len(pushed.AssignedIPs) > 0 {
+			return fmt.Sprintf("握手成功（分配 IP %s），服务端未推送额外子网路由或 DNS", pushed.AssignedIPs[0])
+		}
+		return "握手成功，服务端未推送额外子网路由或 DNS"
+	}
+
+	var summary string
+	switch {
+	case routeN > 0 && dnsN > 0:
+		summary = fmt.Sprintf("已捕获服务端推送 %d 条路由与 %d 个 DNS", routeN, dnsN)
+	case routeN > 0:
+		summary = fmt.Sprintf("已捕获服务端推送 %d 条路由", routeN)
+	default:
+		summary = fmt.Sprintf("已捕获服务端推送 %d 个 DNS", dnsN)
+	}
+
+	if reloadWarn != "" {
+		return summary + "，但" + reloadWarn
+	}
+	if reloaded {
+		return summary + "，并已重载生效"
+	}
+	if !vpn.EffectiveAcceptPushedRoutes(rec) && !vpn.EffectiveAcceptPushedDNS(rec) {
+		return summary + "（自动生效已关闭，可手动转为静态路由）"
+	}
+	if !changed {
+		return summary + "（与缓存一致，无需重载）"
+	}
+	if !rec.Enabled || !coreRunning {
+		return summary + "，已缓存等待启动生效"
+	}
+	return summary
+}
+
+func (a *App) handlePromoteVPNPushedRoutes(payloadJSON string) (model.PromoteVPNPushedRoutesResult, error) {
+	var req struct {
+		ID         string `json:"id"`
+		IncludeDNS *bool  `json:"includeDns"`
+	}
+	if err := decodePayload(payloadJSON, &req); err != nil {
+		return model.PromoteVPNPushedRoutesResult{}, err
+	}
+	id := strings.TrimSpace(req.ID)
+	if id == "" {
+		return model.PromoteVPNPushedRoutesResult{}, errors.New("VPN 配置 ID 不能为空")
+	}
+	includeDNS := req.IncludeDNS == nil || *req.IncludeDNS
+
+	a.mu.RLock()
+	vs := a.vpnStore
+	vv := a.vpnVault
+	vt := a.vpnTracker
+	mgr := a.manager
+	a.mu.RUnlock()
+
+	rec, ok := vs.Get(id)
+	if !ok {
+		return model.PromoteVPNPushedRoutesResult{}, fmt.Errorf("未找到 ID 为 %q 的 VPN 配置", id)
+	}
+
+	var srcPush model.VPNPushedState
+	if rec.CachedPush != nil {
+		srcPush = vpn.NormalizePushedState(*rec.CachedPush)
+	} else if vt != nil {
+		rt := vt.Get(id)
+		srcPush = vpn.NormalizePushedState(model.VPNPushedState{
+			AssignedIPs:     rt.AssignedIPs,
+			Routes:          rt.PushedRoutes,
+			DNS:             rt.PushedDNS,
+			RedirectGateway: rt.PushedRedirectGateway,
+		})
+	}
+
+	if len(srcPush.Routes) == 0 && (!includeDNS || len(srcPush.DNS) == 0) {
+		return model.PromoteVPNPushedRoutesResult{}, errors.New("当前没有可固化的服务端推送路由或 DNS，请先连接隧道或点击拉取推送路由")
+	}
+
+	if err := vpn.NormalizeProfileRecord(&rec); err != nil {
+		return model.PromoteVPNPushedRoutesResult{}, err
+	}
+
+	existingCIDRs := make(map[string]struct{}, len(rec.Routing.StaticRoutes))
+	for _, sr := range rec.Routing.StaticRoutes {
+		existingCIDRs[sr.CIDR] = struct{}{}
+	}
+	routeNote := "来自服务端推送"
+	if rec.Protocol == model.VPNProtocolZeroTier {
+		routeNote = "来自 ZeroTier 托管路由"
+	}
+	addedRoutes := 0
+	for _, cidr := range srcPush.Routes {
+		if _, exists := existingCIDRs[cidr]; exists {
+			continue
+		}
+		existingCIDRs[cidr] = struct{}{}
+		rec.Routing.StaticRoutes = append(rec.Routing.StaticRoutes, model.VPNStaticRoute{
+			CIDR:    cidr,
+			Action:  model.VPNRouteActionVPN,
+			Enabled: true,
+			Note:    routeNote,
+		})
+		addedRoutes++
+	}
+
+	addedDNS := 0
+	if includeDNS && len(srcPush.DNS) > 0 {
+		existingDNS := make(map[string]struct{}, len(rec.Routing.IntranetDNS))
+		for _, d := range rec.Routing.IntranetDNS {
+			existingDNS[strings.TrimSpace(d)] = struct{}{}
+		}
+		for _, d := range srcPush.DNS {
+			d = strings.TrimSpace(d)
+			if d == "" {
+				continue
+			}
+			if _, exists := existingDNS[d]; exists {
+				continue
+			}
+			existingDNS[d] = struct{}{}
+			rec.Routing.IntranetDNS = append(rec.Routing.IntranetDNS, d)
+			addedDNS++
+		}
+	}
+
+	saved := rec
+	if addedRoutes > 0 || addedDNS > 0 {
+		var err error
+		saved, err = vs.Upsert(rec)
+		if err != nil {
+			return model.PromoteVPNPushedRoutesResult{}, err
+		}
+		if vt != nil {
+			vt.SyncProfiles(vs.List(), mgr.VPNRuntimeNames(), mgr.IsRunning())
+		}
+		_ = a.reloadIfRunning(context.Background())
+	}
+
+	var msg string
+	switch {
+	case addedRoutes == 0 && addedDNS == 0:
+		msg = "所有服务端推送路由与 DNS 均已存在于静态配置中，无需重复添加"
+	case addedRoutes > 0 && addedDNS > 0:
+		msg = fmt.Sprintf("已固化 %d 条静态路由与 %d 个内网 DNS", addedRoutes, addedDNS)
+	case addedRoutes > 0:
+		msg = fmt.Sprintf("已固化 %d 条静态路由", addedRoutes)
+	default:
+		msg = fmt.Sprintf("已固化 %d 个内网 DNS", addedDNS)
+	}
+
+	detail := model.VPNProfileDetail{
+		Profile:    saved,
+		SecretMask: vv.HasSecretFlags(id),
+		Runtime:    vt.Get(id),
+	}
+	return model.PromoteVPNPushedRoutesResult{
+		ProfileID:   id,
+		AddedRoutes: addedRoutes,
+		AddedDNS:    addedDNS,
+		Detail:      detail,
+		Message:     msg,
+	}, nil
+}
+
+func (a *App) handlePassiveOpenVPNPush(profileID string, push model.VPNPushedState) {
+	a.mu.RLock()
+	vs := a.vpnStore
+	mgr := a.manager
+	a.mu.RUnlock()
+	if vs == nil {
+		return
+	}
+
+	prev, ok := vs.Get(profileID)
+	if !ok || prev.Protocol != model.VPNProtocolOpenVPN {
+		return
+	}
+
+	// Compare only effective routes/DNS (ignoring dynamic assignedIps and redirectGateway)
+	// so ephemeral IP rotation or redirect-gateway hints never trigger a reload loop.
+	routingChanged := vpn.PushedRoutingDiffers(
+		prev.CachedPush,
+		push,
+		vpn.EffectiveAcceptPushedRoutes(prev),
+		vpn.EffectiveAcceptPushedDNS(prev),
+	)
+	if _, _, err := vs.UpdateCachedPush(profileID, push); err != nil {
+		return
+	}
+	if !routingChanged || !prev.Enabled {
+		return
+	}
+	if mgr == nil || !mgr.IsRunning() {
+		return
+	}
+	a.scheduleDebouncedPushReload()
+}
+
+func (a *App) scheduleDebouncedPushReload() {
+	a.pushReloadMu.Lock()
+	defer a.pushReloadMu.Unlock()
+	delay := a.pushReloadDelay
+	if delay <= 0 {
+		delay = 600 * time.Millisecond
+	}
+	if a.pushReloadTimer != nil {
+		a.pushReloadTimer.Stop()
+	}
+	a.pushReloadTimer = time.AfterFunc(delay, func() {
+		a.mu.RLock()
+		mgr := a.manager
+		a.mu.RUnlock()
+		if mgr == nil || !mgr.IsRunning() {
+			return
+		}
+		_ = a.reloadIfRunning(context.Background())
+	})
+}
+
+func (a *App) cancelDebouncedPushReload() {
+	a.pushReloadMu.Lock()
+	if a.pushReloadTimer != nil {
+		a.pushReloadTimer.Stop()
+		a.pushReloadTimer = nil
+	}
+	a.pushReloadMu.Unlock()
+}
+
+func buildVPNSummary(rec model.VPNProfileRecord, vv *vpn.SecretVault, vt *vpn.StatusTracker, conflicts []string) model.VPNProfileSummary {
 	var mask model.VPNSecretMask
 	if vv != nil {
 		mask = vv.HasSecretFlags(rec.ID)
@@ -1599,22 +2004,25 @@ func buildVPNSummary(rec model.VPNProfileRecord, vv *vpn.SecretVault, vt *vpn.St
 	if vt != nil {
 		runtimeInfo = vt.Get(rec.ID)
 	}
+	bundle := vpn.BuildRoutingRulesAndDNS(rec, rec.Name)
 	return model.VPNProfileSummary{
-		ID:              rec.ID,
-		Name:            rec.Name,
-		Protocol:        rec.Protocol,
-		Enabled:         rec.Enabled,
-		Note:            rec.Note,
-		SortOrder:       rec.SortOrder,
-		EndpointSummary: vpn.EndpointSummary(rec),
-		Routing:         rec.Routing,
-		Probe:           rec.Probe,
-		RuleCount:       len(rec.Routing.IntranetCIDRs) + len(rec.Routing.IntranetDomains),
-		SecretMask:      mask,
-		Runtime:         runtimeInfo,
-		HasStateDir:     vpn.HasStateDir(rec.Protocol),
-		CreatedAt:       rec.CreatedAt,
-		UpdatedAt:       rec.UpdatedAt,
+		ID:               rec.ID,
+		Name:             rec.Name,
+		Protocol:         rec.Protocol,
+		Enabled:          rec.Enabled,
+		Note:             rec.Note,
+		SortOrder:        rec.SortOrder,
+		EndpointSummary:  vpn.EndpointSummary(rec),
+		Routing:          rec.Routing,
+		Probe:            rec.Probe,
+		CachedPush:       rec.CachedPush,
+		RoutingConflicts: conflicts,
+		RuleCount:        len(bundle.Rules),
+		SecretMask:       mask,
+		Runtime:          runtimeInfo,
+		HasStateDir:      vpn.HasStateDir(rec.Protocol),
+		CreatedAt:        rec.CreatedAt,
+		UpdatedAt:        rec.UpdatedAt,
 	}
 }
 

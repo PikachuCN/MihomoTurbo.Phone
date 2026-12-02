@@ -4,6 +4,8 @@ import (
 	"math"
 	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +19,86 @@ const (
 	defaultIdleTrimInterval = 5 * time.Minute
 	idleTrafficRateCapBytes = 256 * 1024 // 256 KB/s low-load threshold on mobile
 )
+
+// GetGoRuntimeMemoryBytes returns the Go runtime's active memory footprint matching GOMEMLIMIT
+// accounting (/memory/classes/total:bytes minus /memory/classes/heap/released:bytes) without STW.
+// Falls back to runtime.MemStats (Sys - HeapReleased) if the runtime metrics are unavailable.
+func GetGoRuntimeMemoryBytes() uint64 {
+	samples := [2]metrics.Sample{
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+	}
+	metrics.Read(samples[:])
+	if samples[0].Value.Kind() == metrics.KindUint64 && samples[1].Value.Kind() == metrics.KindUint64 {
+		total := samples[0].Value.Uint64()
+		released := samples[1].Value.Uint64()
+		if total > released {
+			return total - released
+		}
+	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	if ms.Sys > ms.HeapReleased {
+		return ms.Sys - ms.HeapReleased
+	}
+	return ms.Sys
+}
+
+// parseProcSmapsRollupPSS extracts the "Pss:" value (in kB) from /proc/self/smaps_rollup content
+// and returns it in bytes, or 0 if missing or malformed.
+func parseProcSmapsRollupPSS(raw string) uint64 {
+	return parseProcKBField(raw, "Pss:")
+}
+
+// parseProcStatusRssAnon extracts the "RssAnon:" value (in kB) from /proc/self/status content
+// and returns it in bytes, or 0 if missing or malformed.
+func parseProcStatusRssAnon(raw string) uint64 {
+	return parseProcKBField(raw, "RssAnon:")
+}
+
+func parseProcKBField(raw, prefix string) uint64 {
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, prefix) {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(trimmed, prefix))
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			return 0
+		}
+		val, err := strconv.ParseUint(fields[0], 10, 64)
+		if err != nil || val == 0 {
+			return 0
+		}
+		if len(fields) >= 2 && !strings.EqualFold(fields[1], "kb") {
+			return 0
+		}
+		if val > math.MaxUint64/1024 {
+			return 0
+		}
+		return val * 1024
+	}
+	return 0
+}
+
+func computeFreedBytesEstimate(beforeGo, afterGo, beforePSS, afterPSS, beforeRSS, afterRSS uint64) uint64 {
+	var goFreed, pssFreed, rssFreed uint64
+	if beforeGo > afterGo {
+		goFreed = beforeGo - afterGo
+	}
+	if beforePSS > afterPSS {
+		pssFreed = beforePSS - afterPSS
+	}
+	if beforeRSS > afterRSS {
+		rssFreed = beforeRSS - afterRSS
+	}
+	freed := max(goFreed, pssFreed)
+	if freed == 0 {
+		freed = rssFreed
+	}
+	return freed
+}
 
 // MemoryController manages dynamic Go GC tuning, GOMEMLIMIT soft limits,
 // on-demand and scheduled memory reclamation, and low-load periodic cleanup.
@@ -73,15 +155,18 @@ func (c *MemoryController) OptimizeNow(reason string) model.MemoryStats {
 		cleanReason = "manual"
 	}
 
+	beforeGo := GetGoRuntimeMemoryBytes()
+	beforePSS := GetProcessPSSBytes()
 	beforeRSS := GetProcessRSSBytes()
+
 	runtime.GC()
 	debug.FreeOSMemory()
+
+	afterGo := GetGoRuntimeMemoryBytes()
+	afterPSS := GetProcessPSSBytes()
 	afterRSS := GetProcessRSSBytes()
 
-	var freed uint64
-	if beforeRSS > afterRSS {
-		freed = beforeRSS - afterRSS
-	}
+	freed := computeFreedBytesEstimate(beforeGo, afterGo, beforePSS, afterPSS, beforeRSS, afterRSS)
 
 	c.mu.Lock()
 	c.lastTrimmedAt = time.Now().Format(time.RFC3339)
@@ -159,17 +244,21 @@ func (c *MemoryController) StopBackground() {
 	c.bgMu.Unlock()
 }
 
-// Stats snapshots live OS RSS, Go heap stats, goroutine count, and tuning parameters.
+// Stats snapshots live OS RSS/PSS, Go runtime memory, heap stats, goroutine count, and tuning parameters.
 func (c *MemoryController) Stats() model.MemoryStats {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	rss := GetProcessRSSBytes()
+	pss := GetProcessPSSBytes()
+	goRuntime := GetGoRuntimeMemoryBytes()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	return model.MemoryStats{
 		ProcessRSSBytes:    rss,
+		ProcessPSSBytes:    pss,
+		GoRuntimeBytes:     goRuntime,
 		GoHeapAllocBytes:   ms.HeapAlloc,
 		GoHeapInuseBytes:   ms.HeapInuse,
 		GoHeapSysBytes:     ms.HeapSys,

@@ -1,6 +1,8 @@
 package model
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"unicode"
 )
@@ -24,6 +26,9 @@ func TestMobileConfigDefaultsAndNormalization(t *testing.T) {
 	}
 	if !cfg.LowMemoryMode || cfg.MemoryLimitMB != 64 {
 		t.Fatalf("expected LowMemoryMode=true MemoryLimitMB=64, got %v/%d", cfg.LowMemoryMode, cfg.MemoryLimitMB)
+	}
+	if cfg.Appearance != DefaultMobileAppearance() {
+		t.Fatalf("expected default appearance %+v, got %+v", DefaultMobileAppearance(), cfg.Appearance)
 	}
 
 	dirty := MobileConfig{
@@ -70,6 +75,171 @@ func TestMobileConfigDefaultsAndNormalization(t *testing.T) {
 	NormalizeMobileConfig(&dirty)
 	if dirty.MemoryLimitMB != 512 {
 		t.Fatalf("expected MemoryLimitMB clamped to 512, got %d", dirty.MemoryLimitMB)
+	}
+	if dirty.Appearance != DefaultMobileAppearance() {
+		t.Fatalf("expected zero appearance migrated to defaults %+v, got %+v", DefaultMobileAppearance(), dirty.Appearance)
+	}
+}
+
+func TestMobileAppearanceNormalizationAndCloning(t *testing.T) {
+	// Default values match constants
+	def := DefaultMobileAppearance()
+	if def.ActiveSkinID != DefaultSkinID ||
+		def.SurfaceMaterial != DefaultSurfaceMaterial ||
+		def.GlassPreset != DefaultGlassPreset ||
+		def.ScrimOpacity != DefaultScrimOpacity ||
+		def.GlassTransparency != DefaultGlassTransparency ||
+		def.CardRadiusDp != DefaultCardRadiusDp {
+		t.Fatalf("unexpected DefaultMobileAppearance: %+v", def)
+	}
+
+	// Nil safety
+	NormalizeMobileAppearance(nil)
+
+	// All-zero struct (legacy config migration) populates defaults
+	var zero MobileAppearanceConfig
+	NormalizeMobileAppearance(&zero)
+	if zero != def {
+		t.Fatalf("expected all-zero appearance migrated to %+v, got %+v", def, zero)
+	}
+
+	// Whitespace-only enums with zero ints also migrate to defaults
+	wsZero := MobileAppearanceConfig{
+		ActiveSkinID:    "   ",
+		SurfaceMaterial: "\t",
+		GlassPreset:     " ",
+	}
+	NormalizeMobileAppearance(&wsZero)
+	if wsZero != def {
+		t.Fatalf("expected whitespace-zero appearance migrated to %+v, got %+v", def, wsZero)
+	}
+
+	// Legacy JSON without appearance unmarshaled into zero MobileConfig migrates on normalize
+	var legacyCfg MobileConfig
+	if err := json.Unmarshal([]byte(`{"mode":"rule","themeMode":"dark"}`), &legacyCfg); err != nil {
+		t.Fatalf("unmarshal legacy config: %v", err)
+	}
+	NormalizeMobileConfig(&legacyCfg)
+	if legacyCfg.Appearance != def {
+		t.Fatalf("expected legacy config appearance migrated to %+v, got %+v", def, legacyCfg.Appearance)
+	}
+
+	// Explicit 0 slider values must be preserved (never overwritten with defaults)
+	zeroSliders := MobileAppearanceConfig{
+		ActiveSkinID:      "aurora-glass",
+		SurfaceMaterial:   "glass",
+		GlassPreset:       "custom",
+		ScrimOpacity:      0,
+		GlassTransparency: 0,
+		CardRadiusDp:      12,
+	}
+	NormalizeMobileAppearance(&zeroSliders)
+	if zeroSliders.ScrimOpacity != 0 || zeroSliders.GlassTransparency != 0 || zeroSliders.CardRadiusDp != 12 {
+		t.Fatalf("expected explicit 0 slider values preserved, got %+v", zeroSliders)
+	}
+
+	// JSON serialization must include explicit 0 fields (no omitempty)
+	rawJSON, err := json.Marshal(zeroSliders)
+	if err != nil {
+		t.Fatalf("marshal zeroSliders: %v", err)
+	}
+	jsonStr := string(rawJSON)
+	for _, wantKey := range []string{`"scrimOpacity":0`, `"glassTransparency":0`, `"cardRadiusDp":12`} {
+		if !strings.Contains(jsonStr, wantKey) {
+			t.Fatalf("expected %s in marshaled appearance JSON: %s", wantKey, jsonStr)
+		}
+	}
+
+	// Valid enums (case-insensitive & trimmed)
+	validSkins := []string{"default", "aurora-glass", "amber-mist", "emerald-depth"}
+	validMaterials := []string{"glass", "mica", "solid"}
+	validPresets := []string{"clear", "balanced", "frosted", "custom"}
+	for _, sk := range validSkins {
+		for _, mat := range validMaterials {
+			for _, pr := range validPresets {
+				a := MobileAppearanceConfig{
+					ActiveSkinID:      " " + strings.ToUpper(sk) + " ",
+					SurfaceMaterial:   " " + strings.ToUpper(mat) + " ",
+					GlassPreset:       " " + strings.ToUpper(pr) + " ",
+					ScrimOpacity:      25,
+					GlassTransparency: 60,
+					CardRadiusDp:      14,
+				}
+				NormalizeMobileAppearance(&a)
+				if a.ActiveSkinID != sk || a.SurfaceMaterial != mat || a.GlassPreset != pr {
+					t.Fatalf("valid enum normalization failed for (%s,%s,%s): got %+v", sk, mat, pr, a)
+				}
+			}
+		}
+	}
+
+	// Invalid enums fall back to defaults, negative/low numbers clamp to lower bounds
+	low := MobileAppearanceConfig{
+		ActiveSkinID:      "neon-cyber",
+		SurfaceMaterial:   "acrylic",
+		GlassPreset:       "ultra",
+		ScrimOpacity:      -15,
+		GlassTransparency: -1,
+		CardRadiusDp:      2,
+	}
+	NormalizeMobileAppearance(&low)
+	if low.ActiveSkinID != DefaultSkinID ||
+		low.SurfaceMaterial != DefaultSurfaceMaterial ||
+		low.GlassPreset != DefaultGlassPreset ||
+		low.ScrimOpacity != 0 ||
+		low.GlassTransparency != 0 ||
+		low.CardRadiusDp != MinCardRadiusDp {
+		t.Fatalf("unexpected low-bound / invalid-enum normalization: %+v", low)
+	}
+
+	// Upper bounds clamp strictly to 85 / 100 / 20
+	high := MobileAppearanceConfig{
+		ActiveSkinID:      "emerald-depth",
+		SurfaceMaterial:   "mica",
+		GlassPreset:       "frosted",
+		ScrimOpacity:      120,
+		GlassTransparency: 250,
+		CardRadiusDp:      48,
+	}
+	NormalizeMobileAppearance(&high)
+	if high.ScrimOpacity != MaxScrimOpacity ||
+		high.GlassTransparency != MaxGlassTransparency ||
+		high.CardRadiusDp != MaxCardRadiusDp {
+		t.Fatalf("unexpected high-bound clamping: %+v", high)
+	}
+
+	// CardRadiusDp=0 on non-zero config clamps strictly to MinCardRadiusDp (8)
+	zeroRadius := MobileAppearanceConfig{
+		ActiveSkinID:      "amber-mist",
+		SurfaceMaterial:   "solid",
+		GlassPreset:       "balanced",
+		ScrimOpacity:      34,
+		GlassTransparency: 52,
+		CardRadiusDp:      0,
+	}
+	NormalizeMobileAppearance(&zeroRadius)
+	if zeroRadius.CardRadiusDp != MinCardRadiusDp {
+		t.Fatalf("expected CardRadiusDp=0 clamped to %d, got %d", MinCardRadiusDp, zeroRadius.CardRadiusDp)
+	}
+
+	// CloneMobileConfig copies Appearance completely and independently
+	orig := DefaultMobileConfig()
+	orig.Appearance = MobileAppearanceConfig{
+		ActiveSkinID:      "amber-mist",
+		SurfaceMaterial:   "mica",
+		GlassPreset:       "custom",
+		ScrimOpacity:      18,
+		GlassTransparency: 77,
+		CardRadiusDp:      16,
+	}
+	cloned := CloneMobileConfig(orig)
+	if cloned.Appearance != orig.Appearance {
+		t.Fatalf("CloneMobileConfig did not copy Appearance: orig=%+v cloned=%+v", orig.Appearance, cloned.Appearance)
+	}
+	cloned.Appearance.ActiveSkinID = "emerald-depth"
+	cloned.Appearance.CardRadiusDp = 20
+	if orig.Appearance.ActiveSkinID != "amber-mist" || orig.Appearance.CardRadiusDp != 16 {
+		t.Fatalf("mutating cloned Appearance affected original: %+v", orig.Appearance)
 	}
 }
 

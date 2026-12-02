@@ -374,6 +374,15 @@ func ImportWireGuardConf(rawText string, fileName string) (model.VPNImportResult
 
 	if normCIDRs, err := normalizeCIDRList(intranetCIDRs); err == nil && len(normCIDRs) > 0 {
 		routing.IntranetCIDRs = normCIDRs
+		routing.StaticRoutes = make([]model.VPNStaticRoute, 0, len(normCIDRs))
+		for _, cidr := range normCIDRs {
+			routing.StaticRoutes = append(routing.StaticRoutes, model.VPNStaticRoute{
+				CIDR:    cidr,
+				Action:  model.VPNRouteActionVPN,
+				Enabled: true,
+				Note:    "来自 .conf AllowedIPs",
+			})
+		}
 		res.Notes = append(res.Notes, fmt.Sprintf("已从 AllowedIPs 自动提取 %d 条内网分流网段", len(normCIDRs)))
 	} else if sawDefaultRoute {
 		res.Warnings = append(res.Warnings, "原配置 AllowedIPs 为全局路由 (0.0.0.0/0)，未自动添加内网网段；如仅用于访问内网，请手动添加网段，或通过「VPN 出口」策略组使用")
@@ -434,16 +443,43 @@ func ImportOpenVPNConf(rawText string, filePath string) (model.VPNImportResult, 
 	var blockBuf []string
 
 	var (
-		remoteCount  int
-		hasPortDir   bool
-		dirPort      int
-		needUserPass bool
-		userPassFile string
-		extRefs      = map[string]string{}
-		routeCIDRs   []string
-		dhcpDNS      []string
-		dhcpDomains  []string
+		remoteCount        int
+		hasPortDir         bool
+		dirPort            int
+		needUserPass       bool
+		userPassFile       string
+		extRefs            = map[string]string{}
+		ovpnRoutes         []model.VPNStaticRoute
+		ovpnRouteSeen      = map[string]int{}
+		dhcpDNS            []string
+		dhcpDomains        []string
+		sawRouteNoPull     bool
+		sawPullFilterRoute bool
+		sawPullFilterDNS   bool
+		sawRedirectGateway bool
+		sawPushPeerInfo    bool
+		linkMTUVal         int
+		mssFixVal          int
+		sawMssFix          bool
 	)
+
+	addOVPNRoute := func(cidr string, action string, note string) {
+		if cidr == "" {
+			return
+		}
+		entry := model.VPNStaticRoute{
+			CIDR:    cidr,
+			Action:  action,
+			Enabled: true,
+			Note:    note,
+		}
+		if idx, dup := ovpnRouteSeen[cidr]; dup {
+			ovpnRoutes[idx] = entry
+			return
+		}
+		ovpnRouteSeen[cidr] = len(ovpnRoutes)
+		ovpnRoutes = append(ovpnRoutes, entry)
+	}
 
 	lines := strings.Split(cleaned, "\n")
 	for _, rawLine := range lines {
@@ -581,6 +617,57 @@ func ImportOpenVPNConf(rawText string, filePath string) (model.VPNImportResult, 
 					cfg.MTU = n
 				}
 			}
+		case "link-mtu":
+			if len(args) >= 2 {
+				if n, err := strconv.Atoi(args[1]); err == nil && n > 0 {
+					linkMTUVal = n
+				}
+			}
+		case "mssfix":
+			sawMssFix = true
+			if len(args) >= 2 {
+				if n, err := strconv.Atoi(args[1]); err == nil && n > 0 {
+					mssFixVal = n
+				}
+			}
+		case "handshake-timeout", "hand-window":
+			if len(args) >= 2 {
+				if n, err := strconv.Atoi(args[1]); err == nil && n > 0 {
+					cfg.HandshakeTimeout = n
+				}
+			}
+		case "tran-window":
+			if len(args) >= 2 {
+				if n, err := strconv.Atoi(args[1]); err == nil && n >= 0 {
+					v := n
+					cfg.TranWindow = &v
+				}
+			}
+		case "push-peer-info":
+			sawPushPeerInfo = true
+		case "setenv":
+			if len(args) >= 3 && strings.HasPrefix(args[1], "UV_") {
+				if cfg.PeerInfo == nil {
+					cfg.PeerInfo = map[string]string{}
+				}
+				cfg.PeerInfo[args[1]] = args[2]
+			}
+		case "route-nopull":
+			sawRouteNoPull = true
+			routing.AcceptPushedRoutes = model.BoolPtr(false)
+		case "pull-filter":
+			if len(args) >= 3 && strings.EqualFold(args[1], "ignore") {
+				pat := strings.ToLower(strings.TrimSpace(args[2]))
+				if pat == "route" || strings.HasPrefix(pat, "route ") || pat == "route-ipv6" || strings.HasPrefix(pat, "route-ipv6 ") {
+					sawPullFilterRoute = true
+					routing.AcceptPushedRoutes = model.BoolPtr(false)
+				} else if pat == "dhcp-option" || strings.HasPrefix(pat, "dhcp-option dns") {
+					sawPullFilterDNS = true
+					routing.AcceptPushedDNS = model.BoolPtr(false)
+				}
+			}
+		case "redirect-gateway":
+			sawRedirectGateway = true
 		case "auth-user-pass":
 			needUserPass = true
 			if len(args) >= 2 {
@@ -588,8 +675,26 @@ func ImportOpenVPNConf(rawText string, filePath string) (model.VPNImportResult, 
 			}
 		case "route":
 			if len(args) >= 2 {
-				if cidr, ok := parseOpenVPNRouteToCIDR(args[1:]); ok {
-					routeCIDRs = append(routeCIDRs, cidr)
+				if cidr, isDefault, isNetGateway, ok := parseOpenVPNRouteDirective(args[1:]); ok {
+					if isDefault {
+						sawRedirectGateway = true
+					} else if isNetGateway {
+						addOVPNRoute(cidr, model.VPNRouteActionDirect, "来自 .ovpn (net_gateway)")
+					} else {
+						addOVPNRoute(cidr, model.VPNRouteActionVPN, "来自 .ovpn")
+					}
+				}
+			}
+		case "route-ipv6":
+			if len(args) >= 2 {
+				if cidr, isDefault, isNetGateway, ok := parseOpenVPNRouteIPv6Directive(args[1:]); ok {
+					if isDefault {
+						sawRedirectGateway = true
+					} else if isNetGateway {
+						addOVPNRoute(cidr, model.VPNRouteActionDirect, "来自 .ovpn (net_gateway)")
+					} else {
+						addOVPNRoute(cidr, model.VPNRouteActionVPN, "来自 .ovpn")
+					}
 				}
 			}
 		case "dhcp-option":
@@ -685,9 +790,47 @@ func ImportOpenVPNConf(rawText string, filePath string) (model.VPNImportResult, 
 		}
 	}
 
-	if normCIDRs, err := normalizeCIDRList(routeCIDRs); err == nil && len(normCIDRs) > 0 {
-		routing.IntranetCIDRs = normCIDRs
-		res.Notes = append(res.Notes, fmt.Sprintf("已从 route 指令提取 %d 条内网分流网段", len(normCIDRs)))
+	if len(ovpnRoutes) > 0 {
+		routing.StaticRoutes = ovpnRoutes
+		mirrored := make([]string, 0, len(ovpnRoutes))
+		excludeCount := 0
+		for _, r := range ovpnRoutes {
+			if r.Enabled && r.Action == model.VPNRouteActionVPN {
+				mirrored = append(mirrored, r.CIDR)
+			} else if r.Enabled && r.Action == model.VPNRouteActionDirect {
+				excludeCount++
+			}
+		}
+		routing.IntranetCIDRs = mirrored
+		if excludeCount > 0 {
+			res.Notes = append(res.Notes, fmt.Sprintf("已从 route 指令提取 %d 条静态路由（含 %d 条直连排除）", len(ovpnRoutes), excludeCount))
+		} else {
+			res.Notes = append(res.Notes, fmt.Sprintf("已从 route 指令提取 %d 条静态路由", len(ovpnRoutes)))
+		}
+	}
+	if sawRouteNoPull {
+		res.Notes = append(res.Notes, "检测到 route-nopull，已自动关闭「自动生效服务端推送路由」")
+	} else if sawPullFilterRoute {
+		res.Notes = append(res.Notes, "检测到 pull-filter ignore route，已自动关闭「自动生效服务端推送路由」")
+	}
+	if sawPullFilterDNS {
+		res.Notes = append(res.Notes, "检测到 pull-filter ignore dhcp-option DNS，已自动关闭「自动生效服务端推送 DNS」")
+	}
+	if sawRedirectGateway {
+		res.Warnings = append(res.Warnings, "原配置包含 redirect-gateway 全局网关重定向；为避免误接管全部流量，已保持默认「按路由分流」，如需全局走此隧道请在「路由与 DNS」中手动切换为「全局接管」")
+	}
+	if linkMTUVal > 0 {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("原配置指定了 link-mtu %d；内嵌 Mihomo 使用隧道内部 MTU（tun-mtu），如需调优请在高级参数中手动调整 MTU", linkMTUVal))
+	}
+	if sawMssFix {
+		if mssFixVal > 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("原配置指定了 mssfix %d；用户态协议栈暂不单独设置 mssfix，如遇大包异常可适当调小 MTU", mssFixVal))
+		} else {
+			res.Warnings = append(res.Warnings, "原配置启用了 mssfix；用户态协议栈暂不单独设置 mssfix，如遇大包异常可适当调小 MTU")
+		}
+	}
+	if sawPushPeerInfo {
+		res.Notes = append(res.Notes, "检测到 push-peer-info，如需向服务端上报自定义 PeerInfo 键值对请在高级参数中补充")
 	}
 	if len(dhcpDNS) > 0 {
 		routing.IntranetDNS = normalizeTrimmedUnique(dhcpDNS)
@@ -767,6 +910,12 @@ func ImportMihomoYAML(rawYAML string) (model.VPNImportResult, error) {
 	routing := model.DefaultVPNRoutingConfig(proto)
 	if dp := stringField(proxyMap, "dialer-proxy"); dp != "" {
 		routing.DialerProxy = dp
+	}
+	if ipv := strings.ToLower(strings.TrimSpace(stringField(proxyMap, "ip-version"))); ipv != "" {
+		switch ipv {
+		case "dual", "ipv4", "ipv6", "ipv4-prefer", "ipv6-prefer":
+			routing.IPVersion = ipv
+		}
 	}
 	secrets := model.VPNSecretsInput{}
 
@@ -1213,44 +1362,73 @@ func splitOpenVPNArgs(line string) []string {
 	return args
 }
 
-func parseOpenVPNRouteToCIDR(args []string) (string, bool) {
+func parseOpenVPNRouteDirective(args []string) (cidr string, isDefault bool, isNetGateway bool, ok bool) {
 	if len(args) == 0 {
-		return "", false
+		return "", false, false, false
 	}
 	netStr := strings.TrimSpace(args[0])
-	if netStr == "" || strings.EqualFold(netStr, "net_gateway") || strings.EqualFold(netStr, "vpn_gateway") {
-		return "", false
+	if netStr == "" || strings.EqualFold(netStr, "net_gateway") || strings.EqualFold(netStr, "vpn_gateway") || strings.EqualFold(netStr, "remote_host") {
+		return "", false, false, false
+	}
+	for _, tok := range args[1:] {
+		if strings.EqualFold(strings.TrimSpace(tok), "net_gateway") {
+			isNetGateway = true
+		}
 	}
 	if pfx, err := netip.ParsePrefix(netStr); err == nil {
 		norm := pfx.Masked().String()
-		if norm == "0.0.0.0/0" || norm == "::/0" {
-			return "", false
+		if pfx.Bits() == 0 {
+			return norm, true, isNetGateway, true
 		}
-		return norm, true
+		return norm, false, isNetGateway, true
 	}
 	addr, err := netip.ParseAddr(netStr)
 	if err != nil {
-		return "", false
+		return "", false, false, false
 	}
 	addr = addr.Unmap()
 	bits := addr.BitLen()
 	if len(args) >= 2 && addr.Is4() {
-		if maskAddr, mErr := netip.ParseAddr(strings.TrimSpace(args[1])); mErr == nil && maskAddr.Is4() {
-			m4 := maskAddr.As4()
-			ones, total := net.IPv4Mask(m4[0], m4[1], m4[2], m4[3]).Size()
-			if total == 32 && ones > 0 {
-				bits = ones
-			} else if ones == 0 {
-				return "", false
+		if maskAddr, mErr := netip.ParseAddr(strings.TrimSpace(args[1])); mErr == nil && maskAddr.Unmap().Is4() {
+			ones, valid := ipv4MaskOnes(maskAddr.Unmap())
+			if !valid {
+				return "", false, false, false
 			}
+			bits = ones
 		}
 	}
 	pfx := netip.PrefixFrom(addr, bits).Masked()
 	norm := pfx.String()
-	if norm == "0.0.0.0/0" || norm == "::/0" {
-		return "", false
+	if pfx.Bits() == 0 {
+		return norm, true, isNetGateway, true
 	}
-	return norm, true
+	return norm, false, isNetGateway, true
+}
+
+func parseOpenVPNRouteIPv6Directive(args []string) (cidr string, isDefault bool, isNetGateway bool, ok bool) {
+	if len(args) == 0 {
+		return "", false, false, false
+	}
+	target := strings.TrimSpace(args[0])
+	if target == "" {
+		return "", false, false, false
+	}
+	for _, tok := range args[1:] {
+		if strings.EqualFold(strings.TrimSpace(tok), "net_gateway") {
+			isNetGateway = true
+		}
+	}
+	if pfx, err := netip.ParsePrefix(target); err == nil {
+		norm := pfx.Masked().String()
+		if pfx.Bits() == 0 {
+			return norm, true, isNetGateway, true
+		}
+		return norm, false, isNetGateway, true
+	}
+	if addr, err := netip.ParseAddr(target); err == nil && addr.Is6() {
+		return netip.PrefixFrom(addr, 128).String(), false, isNetGateway, true
+	}
+	return "", false, false, false
 }
 
 func readSafeSiblingFile(baseDir, ref string) (string, error) {

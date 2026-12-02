@@ -375,7 +375,7 @@ func BuildRuntimeConfig(input BuildInput) (BuiltConfig, error) {
 		}
 	}
 
-	vpnRules, nameserverPolicy, vpnProxyNames, vpnCount := buildSurvivingVPNRulesAndDNS(compiledVPNs, proxies)
+	vpnRules, nameserverPolicy, vpnFakeIPFilters, vpnProxyNames, vpnCount := buildSurvivingVPNRulesAndDNS(compiledVPNs, proxies)
 	if len(vpnRules) > 0 {
 		rules = append(vpnRules, rules...)
 	}
@@ -431,7 +431,7 @@ func BuildRuntimeConfig(input BuildInput) (BuiltConfig, error) {
 			RespectRules: false,
 			EnhancedMode: "fake-ip",
 			FakeIPRange:  "198.18.0.1/16",
-			FakeIPFilter: []string{
+			FakeIPFilter: appendUniqueStrings([]string{
 				"*.lan",
 				"*.local",
 				"*.localhost",
@@ -446,7 +446,7 @@ func BuildRuntimeConfig(input BuildInput) (BuiltConfig, error) {
 				"dns.alidns.com",
 				"doh.pub",
 				"dns.pub",
-			},
+			}, vpnFakeIPFilters...),
 			CacheAlgorithm: "arc",
 			CacheMaxSize:   2048,
 			DefaultNameserver: []string{
@@ -1846,9 +1846,9 @@ func appendVPNOutboundsToConfig(
 func buildSurvivingVPNRulesAndDNS(
 	compiled []compiledVPNEntry,
 	finalProxies []map[string]any,
-) (vpnRules []string, nameserverPolicy map[string]any, proxyNames map[string]string, vpnCount int) {
+) (vpnRules []string, nameserverPolicy map[string]any, fakeIPFilters []string, proxyNames map[string]string, vpnCount int) {
 	if len(compiled) == 0 {
-		return nil, nil, nil, 0
+		return nil, nil, nil, nil, 0
 	}
 	finalProxySet := make(map[string]struct{}, len(finalProxies))
 	for _, p := range finalProxies {
@@ -1857,9 +1857,40 @@ func buildSurvivingVPNRulesAndDNS(
 		}
 	}
 
-	seenRule := make(map[string]struct{})
+	validateAndCanonicalize := func(rawRule string, runtimeTarget string) (string, bool) {
+		parts := splitTopLevelCSV(rawRule)
+		if len(parts) < 3 {
+			return "", false
+		}
+		rType := strings.ToUpper(strings.TrimSpace(parts[0]))
+		payload := strings.TrimSpace(parts[1])
+		target := strings.TrimSpace(parts[2])
+		if rType == "" || payload == "" {
+			return "", false
+		}
+		if target != runtimeTarget && target != "DIRECT" {
+			return "", false
+		}
+		if _, allowed := allowedOfflineRuleTypes[rType]; !allowed {
+			return "", false
+		}
+		extraParams := make([]string, 0, len(parts)-3)
+		for _, ex := range parts[3:] {
+			if opt := strings.TrimSpace(ex); opt != "" {
+				extraParams = append(extraParams, opt)
+			}
+		}
+		if !validateMihomoOfflineRule(rType, payload, target, extraParams) {
+			return "", false
+		}
+		return strings.Join(append([]string{rType, payload, target}, extraParams...), ","), true
+	}
+
 	proxyNames = make(map[string]string, len(compiled))
 	policyMap := make(map[string]any)
+	var tier1Specific []string
+	var tier2Private []string
+	var tier3Global []string
 
 	for _, entry := range compiled {
 		if _, survived := finalProxySet[entry.runtimeName]; !survived {
@@ -1871,35 +1902,23 @@ func buildSurvivingVPNRulesAndDNS(
 		}
 
 		bundle := vpn.BuildRoutingRulesAndDNS(entry.item.Profile, entry.runtimeName)
-		for _, rawRule := range bundle.Rules {
-			parts := splitTopLevelCSV(rawRule)
-			if len(parts) < 3 {
-				continue
+		for _, rawRule := range bundle.SpecificRules {
+			if canonical, ok := validateAndCanonicalize(rawRule, entry.runtimeName); ok {
+				tier1Specific = append(tier1Specific, canonical)
 			}
-			rType := strings.ToUpper(strings.TrimSpace(parts[0]))
-			payload := strings.TrimSpace(parts[1])
-			target := strings.TrimSpace(parts[2])
-			if rType == "" || payload == "" || target != entry.runtimeName {
-				continue
+		}
+		for _, rawRule := range bundle.PrivateRules {
+			if canonical, ok := validateAndCanonicalize(rawRule, entry.runtimeName); ok {
+				tier2Private = append(tier2Private, canonical)
 			}
-			if _, allowed := allowedOfflineRuleTypes[rType]; !allowed {
-				continue
+		}
+		for _, rawRule := range bundle.GlobalRules {
+			if canonical, ok := validateAndCanonicalize(rawRule, entry.runtimeName); ok {
+				tier3Global = append(tier3Global, canonical)
 			}
-			extraParams := make([]string, 0, len(parts)-3)
-			for _, ex := range parts[3:] {
-				if opt := strings.TrimSpace(ex); opt != "" {
-					extraParams = append(extraParams, opt)
-				}
-			}
-			if !validateMihomoOfflineRule(rType, payload, target, extraParams) {
-				continue
-			}
-			canonical := strings.Join(append([]string{rType, payload, target}, extraParams...), ",")
-			if _, dup := seenRule[canonical]; dup {
-				continue
-			}
-			seenRule[canonical] = struct{}{}
-			vpnRules = append(vpnRules, canonical)
+		}
+		if len(bundle.FakeIPFilter) > 0 {
+			fakeIPFilters = appendUniqueStrings(fakeIPFilters, bundle.FakeIPFilter...)
 		}
 
 		if len(bundle.NameserverPolicy) > 0 {
@@ -1926,13 +1945,40 @@ func buildSurvivingVPNRulesAndDNS(
 		}
 	}
 
+	// Assemble strictly in Tier 1 (all tunnels' specific domains/CIDRs/excludes)
+	// -> Tier 2 (private RFC1918 takeover)
+	// -> Tier 3 (mandatory loopback/link-local/multicast DIRECT guardrails + global NETWORK TCP/UDP).
+	seenRule := make(map[string]struct{}, len(tier1Specific)+len(tier2Private)+len(tier3Global)+8)
+	appendTier := func(items []string) {
+		for _, canonical := range items {
+			if _, dup := seenRule[canonical]; dup {
+				continue
+			}
+			seenRule[canonical] = struct{}{}
+			vpnRules = append(vpnRules, canonical)
+		}
+	}
+	appendTier(tier1Specific)
+	appendTier(tier2Private)
+	if len(tier3Global) > 0 {
+		for _, rawSafety := range vpn.GlobalSafetyDirectRules() {
+			if canonical, ok := validateAndCanonicalize(rawSafety, "DIRECT"); ok {
+				if _, dup := seenRule[canonical]; !dup {
+					seenRule[canonical] = struct{}{}
+					vpnRules = append(vpnRules, canonical)
+				}
+			}
+		}
+		appendTier(tier3Global)
+	}
+
 	if len(policyMap) > 0 {
 		nameserverPolicy = policyMap
 	}
 	if len(proxyNames) == 0 {
 		proxyNames = nil
 	}
-	return vpnRules, nameserverPolicy, proxyNames, vpnCount
+	return vpnRules, nameserverPolicy, fakeIPFilters, proxyNames, vpnCount
 }
 
 func cloneDirectRawConfig(n model.ProxyNode, finalName string) map[string]any {

@@ -6,7 +6,7 @@
 
 ## 1. 项目全景
 
-**MihomoTurbo.Phone** 参考桌面端项目 MihomoTurbo Pro 的精简模式与完整 8 协议 VPN 引擎，打造轻便小巧、界面克制精致的 Android 原生代理与 VPN 客户端。项目彻底移除桌面版专家模式（主动两阶段测速矩阵、跨国链式优化器、离线路由拓扑地图、VPS SSH 纳管与皮肤壁纸工坊），聚焦移动端高频场景：**代理接管、手动节点切换、订阅管理扫码与完整 8 协议 VPN 中心**。
+**MihomoTurbo.Phone** 参考桌面端项目 MihomoTurbo Pro 的精简模式与完整 8 协议 VPN 引擎，打造轻便小巧、界面克制精致的 Android 原生代理与 VPN 客户端。项目彻底移除桌面版专家模式（主动两阶段测速矩阵、跨国链式优化器、离线路由拓扑地图、VPS SSH 纳管、自定义壁纸上传与外部皮肤插件），聚焦移动端高频场景：**代理接管、手动节点切换、订阅管理扫码、完整 8 协议 VPN 中心，以及轻量零依赖的内置 4 套双主题光学皮肤与材质调节**。
 
 ### 技术栈基线
 
@@ -31,15 +31,17 @@
 ### 不变量 1：零表情符号与 Linear / Apple 1dp 细线视觉规范
 - **全仓库零表情符号**：界面文案、按钮、策略组名称、节点展示名、通知栏文案、日志提示及 Markdown 文档中**严禁出现任何 emoji、国旗字符或粗糙文字符号**。所有图标统一使用 1.5dp 线条的自定义 `ImageVector` 或单色 `VectorDrawable`，状态使用几何圆点表达。
 - **精确复刻克制中性色板与 1dp 细线体系**：
-  - 浅色模式：`RootBg #FBFBFD`、`CardBg #FFFFFF`、`InsetBg #F4F4F6`、`Border rgba(24,24,27,0.09)`、`TextPrimary #18181B`、`Accent #2563EB`、`Emerald #059669`、`Amber #D97706`、`Rose #E11D48`、`Violet #7C3AED`。
-  - 深色模式：`RootBg #09090B`、`CardBg #111114`、`InsetBg #18181C`、`Border rgba(255,255,255,0.08)`、`TextPrimary #F4F4F5`、`Accent #60A5FA`、`Emerald #34D399`、`Amber #FBBF24`、`Rose #FB7185`、`Violet #A78BFA`。
-- **首屏精简布局与极简导航**：首屏「代理」页直接复刻桌面版精简模式单列布局（核心控制卡 + 三状态芯片 + 横向策略组胶囊 + 搜索/排序/测速工具栏 + 单列节点卡片 + 实时速率与一键释存条），底栏固定为 4 标签：`代理` / `VPN` / `订阅` / `设置`。
+  - 默认皮肤「原生默认」严格保持既有浅/深中性色板基线，零光场覆写：
+    - 浅色模式：`RootBg #FBFBFD`、`CardBg #FFFFFF`、`InsetBg #F4F4F6`、`Border rgba(24,24,27,0.09)`、`TextPrimary #18181B`、`Accent #2563EB`、`Emerald #059669`、`Amber #D97706`、`Rose #E11D48`、`Violet #7C3AED`。
+    - 深色模式：`RootBg #09090B`、`CardBg #111114`、`InsetBg #18181C`、`Border rgba(255,255,255,0.08)`、`TextPrimary #F4F4F5`、`Accent #60A5FA`、`Emerald #34D399`、`Amber #FBBF24`、`Rose #FB7185`、`Violet #A78BFA`。
+  - 其他内置双主题光学皮肤（`极光琉璃`、`琥珀暖雾`、`翡翠深海`）与材质调节（液态玻璃 / 云母 / 纯色、护眼遮罩、卡片通透度与圆角）采用原生 Compose Canvas 零依赖绘制，同样严格共享 1dp 细线、高对比度文字与零表情符号规范，不包含壁纸上传或外部皮肤插件。
+- **首屏精简布局与极简导航**：全部 4 个主页面顶栏保持极简（仅状态圆点、`MihomoTurbo` 标题、右侧 VPN 状态徽章与主题切换按钮，不展示「精简」等页面标签）；设置页顶部采用 4 功能选项卡（`代理` / `内核` / `外观` / `系统`），其中「代理模式（规则 / 全局 / 直连）」与「接管与分享（虚拟网卡 TUN、分应用代理、允许局域网共享）」统一归集于「代理」选项卡；首屏「代理」页聚焦节点切换，采用横向策略组胶囊 + 搜索（含 Suggest 提示）/4 项下拉排序（含按国家地区分组一键折叠与展开）/测速工具栏 + 双列小卡片节点网格 + 右下角悬浮启停按钮 + 实时速率与真实 Go 内核内存一键释存条；底栏固定为 4 标签：`代理` / `VPN` / `订阅` / `设置`（图标居中并融合右上角微角标）。
 - **双主题视觉验收红线**：涉及 UI 或样式变更时，必须在 Android 模拟器或真机上完成**浅色与深色双主题**实机截图检查，确保零文字重叠、零横向溢出、零状态栏/导航栏遮挡。
 
 ### 不变量 2：单进程内嵌 JNI 与 Android 15/16 16KB 内存页对齐
 - **单进程低内存架构**：严禁将代理核心拆分至独立 `:core` 进程，避免引入第二个 ART 虚拟机约 25–35 MB 的常驻内存开销与跨进程 FD 传递复杂性。
 - **零回环套接字保护**：`MihomoVpnService` 建立 TUN 接口时必须排除应用自身包名，同时 Go 核心必须将 `dialer.DefaultSocketHook` 绑定至 JNI 回调 `CoreBridge.protectSocket(fd)`，直接调用 `VpnService.protect(fd)` 杜绝出站流量回环。
-- **16KB 页对齐与重定位压缩**：`scripts/build-core.ps1` 编译 `libmihomocore.so` 时必须启用 `-Wl,-z,max-page-size=16384` 与 `-Wl,--pack-dyn-relocs=android`（兼容 Android 6.0+ / `minSdk 26`，显著缩减动态重定位表体积），且 `android/app/build.gradle.kts` 必须保持 `packaging.jniLibs.useLegacyPackaging = false`，确保共享库满足 Android 15/16 16KB 内存页对齐要求。
+- **16KB 页对齐与压缩瘦身打包**：`scripts/build-core.ps1` 编译 `libmihomocore.so` 时必须启用 `-Wl,-z,max-page-size=16384` 与 `-Wl,--pack-dyn-relocs=android`（兼容 Android 6.0+ / `minSdk 26`，显著缩减动态重定位表体积）并校验 ELF LOAD 段对齐为 `Align=0x4000`；`android/app/build.gradle.kts` 使用 `packaging.jniLibs.useLegacyPackaging = true` 对 `.so` 压缩打包，安装解压后完整兼容 Android 15/16 16KB 内存页设备，同时将独立 Release APK 体积从约 67.3 MB 压降至约 25.4 MB。
 
 ### 不变量 3：纯手动 `select` 防跳 IP 与中文地区识别
 - **严禁自动跳 IP 策略组**：默认 `smart` 分组策略生成的全部代理组必须为 `type: select`（手动选择），包含 `节点选择`、`VPN 出口`、`AI 专用`、`流媒体解锁`、`<中文地区>节点` 等；**绝对禁止生成 `url-test` 等自动切换组**，防止出口 IP 在会话中漂移触发 AI、流媒体或金融风控。

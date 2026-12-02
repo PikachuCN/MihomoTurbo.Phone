@@ -486,4 +486,50 @@ object MihomoIcons {
             "M 21 15 L 17.914 11.914 A 2 2 0 0 0 15.086 11.914 L 6 21",
         )
     }
+
+    val Route: ImageVector by lazy {
+        strokeIcon(
+            "Route",
+            circlePath(6f, 19f, 3f),
+            "M 9 19 H 17.5 A 3.5 3.5 0 0 0 17.5 12 H 6.5 A 3.5 3.5 0 0 1 6.5 5 H 15",
+            circlePath(18f, 5f, 3f),
+        )
+    }
+
+    val SlidersHorizontal: ImageVector by lazy {
+        strokeIcon(
+            "SlidersHorizontal",
+            "M 21 4 H 14",
+            "M 10 4 H 3",
+            "M 21 12 H 12",
+            "M 8 12 H 3",
+            "M 21 20 H 16",
+            "M 12 20 H 3",
+            "M 14 2 V 6",
+            "M 8 10 V 14",
+            "M 16 18 V 22",
+        )
+    }
+
+    val Palette: ImageVector by lazy {
+        strokeIcon(
+            "Palette",
+            "M 12 2 A 10 10 0 0 0 2 12 A 10 10 0 0 0 12 22 C 13.7 22 14.5 21.1 14.5 20 C 14.5 19.5 14.3 19.1 14 18.7 C 13.7 18.3 13.5 17.9 13.5 17.5 C 13.5 16.7 14.2 16 15 16 H 17 C 19.8 16 22 13.8 22 11 C 22 6 17.5 2 12 2 Z",
+            circlePath(6.5f, 12.5f, 0.9f),
+            circlePath(8.5f, 7.5f, 0.9f),
+            circlePath(13.5f, 6.5f, 0.9f),
+            circlePath(17.5f, 10.5f, 0.9f),
+        )
+    }
+
+    val Sparkles: ImageVector by lazy {
+        strokeIcon(
+            "Sparkles",
+            "M 9.937 15.5 A 2 2 0 0 0 8.5 14.063 L 2.356 12.463 A 0.5 0.5 0 0 1 2.356 11.537 L 8.5 9.937 A 2 2 0 0 0 9.937 8.5 L 11.537 2.356 A 0.5 0.5 0 0 1 12.463 2.356 L 14.063 8.5 A 2 2 0 0 0 15.5 9.937 L 21.644 11.537 A 0.5 0.5 0 0 1 21.644 12.463 L 15.5 14.063 A 2 2 0 0 0 14.063 15.5 L 12.463 21.644 A 0.5 0.5 0 0 1 11.537 21.644 Z",
+            "M 20 3 V 7",
+            "M 18 5 H 22",
+            "M 4 17 V 20",
+            "M 2.5 18.5 H 5.5",
+        )
+    }
 }

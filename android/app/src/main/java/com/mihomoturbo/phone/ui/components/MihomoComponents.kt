@@ -123,14 +123,14 @@ fun MihomoColors.toneColors(tone: SemanticTone): SemanticToneColors = when (tone
 fun SemanticTone.resolveColors(): SemanticToneColors = MihomoTheme.colors.toneColors(this)
 
 /**
- * 1dp 细线卡片容器（12dp 圆角，零阴影，克制表面）。
+ * 1dp 细线卡片容器（动态联动皮肤圆角与液态玻璃高光描边，零阴影，克制表面）。
  */
 @Composable
 fun MihomoSurfaceCard(
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 12.dp,
+    cornerRadius: Dp = MihomoTheme.appearance.cardCornerRadius,
     backgroundColor: Color = MihomoTheme.colors.cardBg,
-    borderColor: Color = MihomoTheme.colors.border,
+    borderColor: Color = MihomoTheme.colors.cardSpecularBorder,
     contentPadding: PaddingValues = PaddingValues(12.dp),
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
@@ -395,10 +395,19 @@ fun MihomoDelayBadge(
     modifier: Modifier = Modifier,
     clickable: Boolean = true,
     isBuiltin: Boolean = false,
+    compact: Boolean = false,
     onClick: (() -> Unit)? = null,
 ) {
     val colors = MihomoTheme.colors
-    val shape = RoundedCornerShape(6.dp)
+    val shape = RoundedCornerShape(if (compact) 5.dp else 6.dp)
+    val minWidth = if (compact) 40.dp else 54.dp
+    val badgeHeight = if (compact) 22.dp else 28.dp
+    val horizontalPad = if (compact) 6.dp else 8.dp
+    val textStyle = if (compact) {
+        MihomoTextStyles.tabularSmall.copy(fontSize = 10.5.sp, lineHeight = 13.sp)
+    } else {
+        MihomoTextStyles.tabularSmall.copy(fontSize = 11.5.sp)
+    }
 
     val label = if (isBuiltin && !testing) {
         "--"
@@ -420,8 +429,8 @@ fun MihomoDelayBadge(
 
     Box(
         modifier = modifier
-            .defaultMinSize(minWidth = 54.dp)
-            .height(28.dp)
+            .defaultMinSize(minWidth = minWidth)
+            .height(badgeHeight)
             .clip(shape)
             .background(bg, shape)
             .then(
@@ -431,13 +440,13 @@ fun MihomoDelayBadge(
                     Modifier
                 },
             )
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = horizontalPad),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
             color = fg,
-            style = MihomoTextStyles.tabularSmall.copy(fontSize = 11.5.sp),
+            style = textStyle,
             maxLines = 1,
             softWrap = false,
         )
@@ -454,6 +463,7 @@ fun MihomoSearchBar(
     modifier: Modifier = Modifier,
     placeholder: String = "搜索节点、地区、协议...",
     height: Dp = 36.dp,
+    onFocusChange: ((Boolean) -> Unit)? = null,
 ) {
     val colors = MihomoTheme.colors
     var focused by remember { mutableStateOf(false) }
@@ -507,7 +517,10 @@ fun MihomoSearchBar(
                 cursorBrush = SolidColor(colors.accent),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .onFocusChanged { focused = it.isFocused },
+                    .onFocusChanged { state ->
+                        focused = state.isFocused
+                        onFocusChange?.invoke(state.isFocused)
+                    },
             )
         }
 

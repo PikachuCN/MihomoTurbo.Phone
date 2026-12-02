@@ -24,26 +24,127 @@ const (
 	// RealSpeedMinRelativeGainRatio is the minimum relative gain (5%) over the current
 	// recorded speed before refreshing upward.
 	RealSpeedMinRelativeGainRatio = 0.05
+
+	// DefaultSkinID is the default built-in optical skin identifier.
+	DefaultSkinID = "default"
+	// DefaultSurfaceMaterial is the default surface material mode for optical skins.
+	DefaultSurfaceMaterial = "glass"
+	// DefaultGlassPreset is the default optical glass preset identifier.
+	DefaultGlassPreset = "balanced"
+	// DefaultScrimOpacity is the default eye-care scrim opacity percentage (0..85).
+	DefaultScrimOpacity = 34
+	// DefaultGlassTransparency is the default card glass transparency percentage (0..100).
+	DefaultGlassTransparency = 52
+	// DefaultCardRadiusDp is the default card corner radius in dp (8..20).
+	DefaultCardRadiusDp = 12
+	// MinCardRadiusDp is the minimum configurable card corner radius in dp.
+	MinCardRadiusDp = 8
+	// MaxCardRadiusDp is the maximum configurable card corner radius in dp.
+	MaxCardRadiusDp = 20
+	// MaxScrimOpacity is the maximum configurable eye-care scrim opacity percentage.
+	MaxScrimOpacity = 85
+	// MaxGlassTransparency is the maximum configurable card glass transparency percentage.
+	MaxGlassTransparency = 100
 )
+
+// MobileAppearanceConfig holds persistent optical skin, surface material, and radius settings.
+type MobileAppearanceConfig struct {
+	ActiveSkinID      string `json:"activeSkinId"`      // "default", "aurora-glass", "amber-mist", "emerald-depth"
+	SurfaceMaterial   string `json:"surfaceMaterial"`   // "glass", "mica", "solid"
+	GlassPreset       string `json:"glassPreset"`       // "clear", "balanced", "frosted", "custom"
+	ScrimOpacity      int    `json:"scrimOpacity"`      // 0..85 (%)
+	GlassTransparency int    `json:"glassTransparency"` // 0..100 (%)
+	CardRadiusDp      int    `json:"cardRadiusDp"`      // 8..20 (dp), default 12
+}
+
+// DefaultMobileAppearance returns the default optical skin and material appearance settings.
+func DefaultMobileAppearance() MobileAppearanceConfig {
+	return MobileAppearanceConfig{
+		ActiveSkinID:      DefaultSkinID,
+		SurfaceMaterial:   DefaultSurfaceMaterial,
+		GlassPreset:       DefaultGlassPreset,
+		ScrimOpacity:      DefaultScrimOpacity,
+		GlassTransparency: DefaultGlassTransparency,
+		CardRadiusDp:      DefaultCardRadiusDp,
+	}
+}
+
+// NormalizeMobileAppearance validates and clamps appearance fields in place.
+// When all fields are zero (migrating from a legacy config.json without appearance),
+// it populates defaults while preserving explicit 0 slider values on configured records.
+func NormalizeMobileAppearance(a *MobileAppearanceConfig) {
+	if a == nil {
+		return
+	}
+	if strings.TrimSpace(a.ActiveSkinID) == "" &&
+		strings.TrimSpace(a.SurfaceMaterial) == "" &&
+		strings.TrimSpace(a.GlassPreset) == "" &&
+		a.ScrimOpacity == 0 &&
+		a.GlassTransparency == 0 &&
+		a.CardRadiusDp == 0 {
+		*a = DefaultMobileAppearance()
+		return
+	}
+
+	switch strings.ToLower(strings.TrimSpace(a.ActiveSkinID)) {
+	case "default", "aurora-glass", "amber-mist", "emerald-depth":
+		a.ActiveSkinID = strings.ToLower(strings.TrimSpace(a.ActiveSkinID))
+	default:
+		a.ActiveSkinID = DefaultSkinID
+	}
+
+	switch strings.ToLower(strings.TrimSpace(a.SurfaceMaterial)) {
+	case "glass", "mica", "solid":
+		a.SurfaceMaterial = strings.ToLower(strings.TrimSpace(a.SurfaceMaterial))
+	default:
+		a.SurfaceMaterial = DefaultSurfaceMaterial
+	}
+
+	switch strings.ToLower(strings.TrimSpace(a.GlassPreset)) {
+	case "clear", "balanced", "frosted", "custom":
+		a.GlassPreset = strings.ToLower(strings.TrimSpace(a.GlassPreset))
+	default:
+		a.GlassPreset = DefaultGlassPreset
+	}
+
+	if a.ScrimOpacity < 0 {
+		a.ScrimOpacity = 0
+	} else if a.ScrimOpacity > MaxScrimOpacity {
+		a.ScrimOpacity = MaxScrimOpacity
+	}
+
+	if a.GlassTransparency < 0 {
+		a.GlassTransparency = 0
+	} else if a.GlassTransparency > MaxGlassTransparency {
+		a.GlassTransparency = MaxGlassTransparency
+	}
+
+	if a.CardRadiusDp < MinCardRadiusDp {
+		a.CardRadiusDp = MinCardRadiusDp
+	} else if a.CardRadiusDp > MaxCardRadiusDp {
+		a.CardRadiusDp = MaxCardRadiusDp
+	}
+}
 
 // MobileConfig holds persistent user configuration for MihomoTurbo Phone (Android).
 type MobileConfig struct {
-	Mode                  string            `json:"mode"`                            // "rule", "global", "direct"
-	TunEnabled            bool              `json:"tunEnabled"`                      // default true on mobile (VpnService TUN)
-	PerAppMode            string            `json:"perAppMode"`                      // "all", "allow", "disallow"
-	PerAppPackages        []string          `json:"perAppPackages"`                  // Android package names for allow/disallow
-	AllowLan              bool              `json:"allowLan"`                        // expose mixedPort to LAN / hotspot
-	BypassLan             bool              `json:"bypassLan"`                       // bypass private LAN CIDRs
-	MixedPort             int               `json:"mixedPort"`                       // default 7890
-	IPv6                  bool              `json:"ipv6"`                            // default false
-	LogLevel              string            `json:"logLevel"`                        // "silent", "error", "warning", "info", "debug"
-	GroupStrategy         string            `json:"groupStrategy"`                   // "smart" (default), "subscription"
-	GroupTemplateSourceID string            `json:"groupTemplateSourceId,omitempty"` // optional preferred subscription template ID
-	RecordRealSpeedPeak   bool              `json:"recordRealSpeedPeak"`             // default true
-	LowMemoryMode         bool              `json:"lowMemoryMode"`                   // default true
-	MemoryLimitMB         int               `json:"memoryLimitMb"`                   // default 64 (mobile tuned 32..512)
-	ThemeMode             string            `json:"themeMode"`                       // "system", "light", "dark"
-	SelectedNodes         map[string]string `json:"selectedNodes"`                   // group name -> selected proxy name
+	Mode                  string                 `json:"mode"`                            // "rule", "global", "direct"
+	TunEnabled            bool                   `json:"tunEnabled"`                      // default true on mobile (VpnService TUN)
+	PerAppMode            string                 `json:"perAppMode"`                      // "all", "allow", "disallow"
+	PerAppPackages        []string               `json:"perAppPackages"`                  // Android package names for allow/disallow
+	AllowLan              bool                   `json:"allowLan"`                        // expose mixedPort to LAN / hotspot
+	BypassLan             bool                   `json:"bypassLan"`                       // bypass private LAN CIDRs
+	MixedPort             int                    `json:"mixedPort"`                       // default 7890
+	IPv6                  bool                   `json:"ipv6"`                            // default false
+	LogLevel              string                 `json:"logLevel"`                        // "silent", "error", "warning", "info", "debug"
+	GroupStrategy         string                 `json:"groupStrategy"`                   // "smart" (default), "subscription"
+	GroupTemplateSourceID string                 `json:"groupTemplateSourceId,omitempty"` // optional preferred subscription template ID
+	RecordRealSpeedPeak   bool                   `json:"recordRealSpeedPeak"`             // default true
+	LowMemoryMode         bool                   `json:"lowMemoryMode"`                   // default true
+	MemoryLimitMB         int                    `json:"memoryLimitMb"`                   // default 64 (mobile tuned 32..512)
+	ThemeMode             string                 `json:"themeMode"`                       // "system", "light", "dark"
+	Appearance            MobileAppearanceConfig `json:"appearance"`                      // built-in optical skin & material settings
+	SelectedNodes         map[string]string      `json:"selectedNodes"`                   // group name -> selected proxy name
 }
 
 // DefaultMobileConfig returns sensible mobile defaults for MihomoTurbo Phone.
@@ -63,6 +164,7 @@ func DefaultMobileConfig() MobileConfig {
 		LowMemoryMode:       true,
 		MemoryLimitMB:       DefaultMemoryLimitMB,
 		ThemeMode:           "system",
+		Appearance:          DefaultMobileAppearance(),
 		SelectedNodes:       map[string]string{},
 	}
 }
@@ -145,6 +247,8 @@ func NormalizeMobileConfig(cfg *MobileConfig) {
 	default:
 		cfg.ThemeMode = "system"
 	}
+
+	NormalizeMobileAppearance(&cfg.Appearance)
 
 	if cfg.SelectedNodes == nil {
 		cfg.SelectedNodes = map[string]string{}
@@ -307,6 +411,8 @@ func sanitizeSpeedMbps(v float64) float64 {
 // MemoryStats reports Go runtime and OS process memory usage alongside low-memory tuning state.
 type MemoryStats struct {
 	ProcessRSSBytes    uint64 `json:"processRssBytes"`
+	ProcessPSSBytes    uint64 `json:"processPssBytes,omitempty"`
+	GoRuntimeBytes     uint64 `json:"goRuntimeBytes,omitempty"`
 	GoHeapAllocBytes   uint64 `json:"goHeapAllocBytes"`
 	GoHeapInuseBytes   uint64 `json:"goHeapInuseBytes"`
 	GoHeapSysBytes     uint64 `json:"goHeapSysBytes"`
@@ -354,6 +460,8 @@ type ProxyTrafficSample struct {
 	DownTotal         int64  `json:"downTotal"`
 	ActiveConnections int    `json:"activeConnections"`
 	MemoryRSSBytes    uint64 `json:"memoryRssBytes"`
+	MemoryGoBytes     uint64 `json:"memoryGoBytes,omitempty"`
+	MemoryPSSBytes    uint64 `json:"memoryPssBytes,omitempty"`
 }
 
 // ProxyItemView describes a selectable proxy node, VPN outbound, nested group, or builtin target.

@@ -35,6 +35,7 @@ const (
 	logFlushMaxBatch           = 32
 	realSpeedSubTickInterval   = 250 * time.Millisecond
 	realSpeedSubTicksPerSample = 4
+	pssSampleIntervalTicks     = 5
 	startupTrimDelay           = 3 * time.Second
 	maxGroupTestWorkers        = 8
 )
@@ -97,9 +98,11 @@ type Manager struct {
 	stateMu         sync.RWMutex
 	vpnProvider     VPNProvider
 	protectSocketFn func(fd int) bool
-	starting        bool
-	startedAt       time.Time
-	activeCfg       model.MobileConfig
+	starting             bool
+	startedAt            time.Time
+	sessionBaseUpTotal   int64
+	sessionBaseDownTotal int64
+	activeCfg            model.MobileConfig
 	built           *BuiltConfig
 	tunActive       bool
 	lastError       string
@@ -449,12 +452,21 @@ func (m *Manager) applyRuntime(ctx context.Context, input BuildInput, isReload b
 	m.lastError = ""
 	if !wasRunning || m.startedAt.IsZero() {
 		m.startedAt = time.Now()
+		baseUp, baseDown := statistic.DefaultManager.Total()
+		m.sessionBaseUpTotal = baseUp
+		m.sessionBaseDownTotal = baseDown
 	}
 	if !isReload {
 		m.delayCache = make(map[string]int)
 	}
 	m.running.Store(true)
 	m.stateMu.Unlock()
+
+	if !wasRunning {
+		m.trafficMu.Lock()
+		m.trafficBuf.Clear()
+		m.trafficMu.Unlock()
+	}
 
 	m.startTrafficLoop()
 	m.mem.StartIdleLoop(defaultIdleTrimInterval)
@@ -483,6 +495,9 @@ func (m *Manager) Stop() (model.ProxyRuntimeStatus, error) {
 	m.stopTrafficLoop()
 	m.mem.StopBackground()
 	m.latestBps.Store(0)
+	m.trafficMu.Lock()
+	m.trafficBuf.Clear()
+	m.trafficMu.Unlock()
 
 	m.coreMu.Lock()
 	ports := listener.GetPorts()
@@ -952,9 +967,10 @@ func (m *Manager) GetConnections() model.ProxyConnectionsSnapshot {
 		return items[i].ID < items[j].ID
 	})
 
+	upTotal, downTotal := m.sessionTrafficTotals(snap.UploadTotal, snap.DownloadTotal)
 	return model.ProxyConnectionsSnapshot{
-		DownloadTotal: snap.DownloadTotal,
-		UploadTotal:   snap.UploadTotal,
+		DownloadTotal: downTotal,
+		UploadTotal:   upTotal,
 		ActiveCount:   len(items),
 		MemoryBytes:   GetProcessRSSBytes(),
 		Connections:   items,
@@ -1135,6 +1151,8 @@ func (m *Manager) startTrafficLoop() {
 		defer ticker.Stop()
 
 		subTickCount := 0
+		sampleTickCount := 0
+		var cachedPSSBytes uint64
 		prevTrackers := make(map[string]*statistic.TrackerInfo)
 		for {
 			select {
@@ -1218,8 +1236,15 @@ func (m *Manager) startTrafficLoop() {
 					continue
 				}
 
+				sampleTickCount++
+				goMemBytes := GetGoRuntimeMemoryBytes()
+				if cachedPSSBytes == 0 || (sampleTickCount-1)%pssSampleIntervalTicks == 0 {
+					cachedPSSBytes = GetProcessPSSBytes()
+				}
+
 				upBps, downBps := statistic.DefaultManager.Now()
-				upTotal, downTotal := statistic.DefaultManager.Total()
+				rawUpTotal, rawDownTotal := statistic.DefaultManager.Total()
+				upTotal, downTotal := m.sessionTrafficTotals(rawUpTotal, rawDownTotal)
 				m.latestBps.Store(upBps + downBps)
 
 				sample := model.ProxyTrafficSample{
@@ -1230,6 +1255,8 @@ func (m *Manager) startTrafficLoop() {
 					DownTotal:         downTotal,
 					ActiveConnections: conns,
 					MemoryRSSBytes:    GetProcessRSSBytes(),
+					MemoryGoBytes:     goMemBytes,
+					MemoryPSSBytes:    cachedPSSBytes,
 				}
 
 				m.trafficMu.Lock()
@@ -1783,12 +1810,36 @@ func (r *trafficRing) Push(sample model.ProxyTrafficSample) {
 	r.head = (r.head + 1) % len(r.buf)
 }
 
+func (m *Manager) sessionTrafficTotals(rawUp, rawDown int64) (int64, int64) {
+	if !m.IsRunning() {
+		return 0, 0
+	}
+	m.stateMu.RLock()
+	baseUp, baseDown := m.sessionBaseUpTotal, m.sessionBaseDownTotal
+	m.stateMu.RUnlock()
+	up := rawUp - baseUp
+	if up < 0 {
+		up = 0
+	}
+	down := rawDown - baseDown
+	if down < 0 {
+		down = 0
+	}
+	return up, down
+}
+
 func (r *trafficRing) Snapshot() []model.ProxyTrafficSample {
 	out := make([]model.ProxyTrafficSample, r.count)
 	for i := 0; i < r.count; i++ {
 		out[i] = r.buf[(r.head+i)%len(r.buf)]
 	}
 	return out
+}
+
+func (r *trafficRing) Clear() {
+	clear(r.buf)
+	r.head = 0
+	r.count = 0
 }
 
 type logRing struct {

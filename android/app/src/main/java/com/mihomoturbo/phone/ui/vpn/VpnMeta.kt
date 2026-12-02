@@ -2,6 +2,8 @@ package com.mihomoturbo.phone.ui.vpn
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.vector.ImageVector
+import com.mihomoturbo.phone.core.VPNRoutingConfig
+import com.mihomoturbo.phone.core.VPNStaticRoute
 import com.mihomoturbo.phone.ui.components.SemanticTone
 import com.mihomoturbo.phone.ui.icons.MihomoIcons
 import java.net.URI
@@ -57,6 +59,104 @@ enum class VpnProbeMode(val id: String) {
     Tcp("tcp"),
     Http("http"),
 }
+
+/**
+ * VPN 隧道流量接管模式。
+ */
+enum class VpnRouteMode(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val description: String,
+    val tone: SemanticTone,
+) {
+    Split(
+        id = "split",
+        label = "按路由分流",
+        shortLabel = "分流",
+        description = "仅静态路由、服务端推送路由与内网域名走此隧道，其余流量按主代理规则分流",
+        tone = SemanticTone.Accent,
+    ),
+    Private(
+        id = "private",
+        label = "接管私网",
+        shortLabel = "接管私网",
+        description = "除静态路由外，自动接管全部 RFC1918 私网段（10/8、172.16/12、192.168/16），优先于全局绕过局域网",
+        tone = SemanticTone.Violet,
+    ),
+    Global(
+        id = "global",
+        label = "全局接管",
+        shortLabel = "全局接管",
+        description = "将全部常规 TCP/UDP 流量经此隧道转发，自动保留回环、链路本地、组播与排除路由直连",
+        tone = SemanticTone.Amber,
+    ),
+}
+
+/**
+ * 静态路由条目动作（走此隧道或排除直连）。
+ */
+enum class VpnRouteAction(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val tone: SemanticTone,
+) {
+    Vpn(
+        id = "vpn",
+        label = "走此隧道",
+        shortLabel = "走隧道",
+        tone = SemanticTone.Accent,
+    ),
+    Direct(
+        id = "direct",
+        label = "排除直连",
+        shortLabel = "排除直连",
+        tone = SemanticTone.Amber,
+    ),
+}
+
+/**
+ * VPN 编辑器三段分页签。
+ */
+enum class VpnEditorTab(
+    val id: String,
+    val label: String,
+) {
+    Connection(id = "connection", label = "连接配置"),
+    Routing(id = "routing", label = "路由与 DNS"),
+    Diagnostics(id = "diagnostics", label = "探活与预览"),
+}
+
+@Immutable
+data class VpnIpVersionOption(
+    val value: String,
+    val label: String,
+    val shortLabel: String,
+    val description: String,
+)
+
+@Immutable
+data class StaticRouteParseResult(
+    val valid: Boolean,
+    val route: VPNStaticRoute? = null,
+    val error: String? = null,
+    val warning: String? = null,
+)
+
+@Immutable
+data class StaticRouteBatchError(
+    val lineNumber: Int,
+    val rawLine: String,
+    val error: String,
+)
+
+@Immutable
+data class StaticRouteBatchParseResult(
+    val routes: List<VPNStaticRoute> = emptyList(),
+    val errors: List<StaticRouteBatchError> = emptyList(),
+    val warnings: List<String> = emptyList(),
+)
 
 @Immutable
 data class VpnFieldHints(
@@ -439,6 +539,62 @@ object VpnMeta {
         ),
     )
 
+    val excludeCidrPresets: List<IntranetCidrPreset> = listOf(
+        IntranetCidrPreset(
+            cidr = "192.168.1.0/24",
+            label = "排除 192.168.1.0/24",
+            description = "常见光猫 / 家庭局域网段直连",
+        ),
+        IntranetCidrPreset(
+            cidr = "192.168.0.0/24",
+            label = "排除 192.168.0.0/24",
+            description = "常见家庭路由器默认段直连",
+        ),
+        IntranetCidrPreset(
+            cidr = "192.168.31.0/24",
+            label = "排除 192.168.31.0/24",
+            description = "常见家用路由器局域网段直连",
+        ),
+        IntranetCidrPreset(
+            cidr = "192.168.50.0/24",
+            label = "排除 192.168.50.0/24",
+            description = "常见双频路由器局域网段直连",
+        ),
+    )
+
+    val ipVersionOptions: List<VpnIpVersionOption> = listOf(
+        VpnIpVersionOption(
+            value = "",
+            label = "默认双栈",
+            shortLabel = "默认",
+            description = "不覆写 ip-version，跟随内核与系统网络策略",
+        ),
+        VpnIpVersionOption(
+            value = "ipv4-prefer",
+            label = "优先 IPv4",
+            shortLabel = "优先 v4",
+            description = "优先使用 IPv4 连接隧道网关，失败时回退 IPv6",
+        ),
+        VpnIpVersionOption(
+            value = "ipv4",
+            label = "仅 IPv4",
+            shortLabel = "仅 v4",
+            description = "强制仅通过 IPv4 解析并连接隧道网关",
+        ),
+        VpnIpVersionOption(
+            value = "ipv6-prefer",
+            label = "优先 IPv6",
+            shortLabel = "优先 v6",
+            description = "优先使用 IPv6 连接隧道网关，失败时回退 IPv4",
+        ),
+        VpnIpVersionOption(
+            value = "ipv6",
+            label = "仅 IPv6",
+            shortLabel = "仅 v6",
+            description = "强制仅通过 IPv6 解析并连接隧道网关",
+        ),
+    )
+
     val statusMap: Map<VpnRuntimeState, VpnStatusDisplay> = mapOf(
         VpnRuntimeState.Disabled to VpnStatusDisplay(
             state = VpnRuntimeState.Disabled,
@@ -550,6 +706,104 @@ object VpnMeta {
         return getProtocolMeta(rawProtocol).shortLabel
     }
 
+    fun normalizeRouteMode(raw: String?): VpnRouteMode {
+        return when (raw.orEmpty().trim().lowercase()) {
+            "private" -> VpnRouteMode.Private
+            "global" -> VpnRouteMode.Global
+            else -> VpnRouteMode.Split
+        }
+    }
+
+    fun normalizeRouteAction(raw: String?): VpnRouteAction {
+        return when (raw.orEmpty().trim().lowercase()) {
+            "direct", "exclude", "bypass" -> VpnRouteAction.Direct
+            else -> VpnRouteAction.Vpn
+        }
+    }
+
+    fun normalizeIpVersion(raw: String?): String {
+        return when (raw.orEmpty().trim().lowercase()) {
+            "ipv4" -> "ipv4"
+            "ipv6" -> "ipv6"
+            "ipv4-prefer" -> "ipv4-prefer"
+            "ipv6-prefer" -> "ipv6-prefer"
+            else -> ""
+        }
+    }
+
+    fun getIpVersionOption(raw: String?): VpnIpVersionOption {
+        val normalized = normalizeIpVersion(raw)
+        return ipVersionOptions.firstOrNull { it.value == normalized } ?: ipVersionOptions.first()
+    }
+
+    /**
+     * 解析 CIDR 的掩码前缀长度（IPv4 为 0..32，IPv6 为 0..128），格式非法时返回 -1。
+     */
+    fun cidrPrefixLength(cidr: String): Int {
+        val clean = cidr.trim()
+        val slash = clean.indexOf('/')
+        if (slash <= 0 || slash != clean.lastIndexOf('/')) return -1
+        val ipPart = clean.substring(0, slash)
+        val prefix = clean.substring(slash + 1).toIntOrNull() ?: return -1
+        return when {
+            isValidIpv4(ipPart) && prefix in 0..32 -> prefix
+            isValidIpv6(ipPart) && prefix in 0..128 -> prefix
+            else -> -1
+        }
+    }
+
+    /**
+     * 按 LPM 最长前缀优先排序静态路由（前缀降序；相同前缀时排除直连 direct 优先于走隧道 vpn）。
+     */
+    fun sortStaticRoutesByLpm(routes: List<VPNStaticRoute>): List<VPNStaticRoute> {
+        return routes.withIndex()
+            .sortedWith(
+                compareByDescending<IndexedValue<VPNStaticRoute>> { cidrPrefixLength(it.value.cidr) }
+                    .thenBy { if (normalizeRouteAction(it.value.action) == VpnRouteAction.Direct) 0 else 1 }
+                    .thenBy { it.index },
+            )
+            .map { it.value }
+    }
+
+    /**
+     * 读取隧道当前生效的结构化静态路由；兼容旧配置仅存在 intranetCidrs 的情况。
+     */
+    fun effectiveStaticRoutes(routing: VPNRoutingConfig): List<VPNStaticRoute> {
+        if (routing.staticRoutes.isNotEmpty()) {
+            return routing.staticRoutes
+        }
+        return routing.intranetCidrs
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .map { cidr ->
+                VPNStaticRoute(
+                    cidr = cidr,
+                    action = VpnRouteAction.Vpn.id,
+                    enabled = true,
+                    note = "",
+                )
+            }
+    }
+
+    /**
+     * 更新结构化静态路由并同步镜像启用中的走隧道网段回旧版 intranetCidrs，保持向后兼容。
+     */
+    fun syncRoutingStaticRoutes(
+        routing: VPNRoutingConfig,
+        routes: List<VPNStaticRoute>,
+    ): VPNRoutingConfig {
+        val mirroredCidrs = routes
+            .filter { it.enabled && normalizeRouteAction(it.action) == VpnRouteAction.Vpn }
+            .map { it.cidr.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        return routing.copy(
+            staticRoutes = routes,
+            intranetCidrs = mirroredCidrs,
+        )
+    }
+
     // -------------------------------------------------------------------------
     // Client-Side Format Validators (Friendly Chinese Messages)
     // -------------------------------------------------------------------------
@@ -565,6 +819,12 @@ object VpnMeta {
     private val DNS_SCHEME_REGEX = Regex("^(udp|tcp|tls|https|quic)://", RegexOption.IGNORE_CASE)
     private val HTTP_SCHEME_REGEX = Regex("^https?://", RegexOption.IGNORE_CASE)
     private val BRACKET_HOST_PORT_REGEX = Regex("^\\[([^\\]]+)]:(\\d{1,5})$")
+    private val WHITESPACE_SPLIT_REGEX = Regex("\\s+")
+    private val NEWLINE_SPLIT_REGEX = Regex("\\r\\n|\\n|\\r")
+    private val PUSH_DIRECTIVE_REGEX = Regex("^push\\s+(.+)$", RegexOption.IGNORE_CASE)
+    private val ROUTE_V6_DIRECTIVE_REGEX = Regex("^route-ipv6\\s+(.+)$", RegexOption.IGNORE_CASE)
+    private val ROUTE_V4_DIRECTIVE_REGEX = Regex("^route\\s+(.+)$", RegexOption.IGNORE_CASE)
+    private val OPENVPN_GATEWAY_KEYWORDS = setOf("vpn_gateway", "net_gateway", "remote_host", "default")
 
     fun isValidIpv4(raw: String): Boolean {
         val parts = raw.split('.')
@@ -1026,5 +1286,494 @@ object VpnMeta {
             valid = false,
             error = "服务端地址格式无效，请输入有效的域名、IPv4 或 IPv6 地址",
         )
+    }
+
+    // -------------------------------------------------------------------------
+    // Static Route Parsing & Batch Import Helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * 解析单条静态路由输入，支持：
+     * - 标准 CIDR（10.20.0.0/16、fd00::/48）
+     * - 传统 IPv4 子网掩码（192.168.50.0 255.255.255.0 或 192.168.50.0/255.255.255.0）
+     * - OpenVPN 指令行（route 172.20.0.0 255.255.0.0、push "route ..."、route-ipv6 ...）
+     * - 单主机 IP 自动补 /32 或 /128
+     * - ! 前缀表示排除直连，# 或 ; 表示行尾备注
+     */
+    fun parseStaticRouteInput(
+        raw: String,
+        defaultAction: VpnRouteAction = VpnRouteAction.Vpn,
+        noteOverride: String? = null,
+    ): StaticRouteParseResult {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            return StaticRouteParseResult(
+                valid = false,
+                error = "请输入静态路由目标，例如 10.20.0.0/16 或 192.168.50.0 255.255.255.0",
+            )
+        }
+
+        val commentIdx = trimmed.indexOfFirst { it == '#' || it == ';' }
+        var body = if (commentIdx >= 0) trimmed.substring(0, commentIdx).trim() else trimmed
+        val inlineNote = if (commentIdx >= 0) trimmed.substring(commentIdx + 1).trim() else ""
+        if (body.isEmpty()) {
+            return StaticRouteParseResult(
+                valid = false,
+                error = "仅包含备注符号，请输入有效的 IP 或网段",
+            )
+        }
+
+        var action = defaultAction
+        var explicitAction = false
+        if (body.startsWith("!")) {
+            action = VpnRouteAction.Direct
+            explicitAction = true
+            body = body.substring(1).trim()
+            if (body.isEmpty()) {
+                return StaticRouteParseResult(
+                    valid = false,
+                    error = "排除前缀 ! 后缺少目标网段，例如 !192.168.1.0/24",
+                )
+            }
+        }
+
+        var fromRouteDirective = false
+        var forceIpv6 = false
+
+        val pushMatch = PUSH_DIRECTIVE_REGEX.matchEntire(body)
+        if (pushMatch != null) {
+            var inner = pushMatch.groupValues[1].trim()
+            if (inner.length >= 2 && (
+                    (inner.startsWith("\"") && inner.endsWith("\"")) ||
+                        (inner.startsWith("'") && inner.endsWith("'"))
+                    )
+            ) {
+                inner = inner.substring(1, inner.length - 1).trim()
+            }
+            if (inner.isEmpty()) {
+                return StaticRouteParseResult(
+                    valid = false,
+                    error = "push 指令内容为空，例如 push \"route 10.20.0.0 255.255.0.0\"",
+                )
+            }
+            body = inner
+        }
+
+        val routeV6Match = ROUTE_V6_DIRECTIVE_REGEX.matchEntire(body)
+        if (routeV6Match != null) {
+            fromRouteDirective = true
+            forceIpv6 = true
+            body = routeV6Match.groupValues[1].trim()
+        } else {
+            val routeV4Match = ROUTE_V4_DIRECTIVE_REGEX.matchEntire(body)
+            if (routeV4Match != null) {
+                fromRouteDirective = true
+                body = routeV4Match.groupValues[1].trim()
+            } else if (pushMatch != null) {
+                return StaticRouteParseResult(
+                    valid = false,
+                    error = "仅支持解析 push \"route ...\" 或 push \"route-ipv6 ...\" 路由指令",
+                )
+            }
+        }
+
+        val tokens = body.split(WHITESPACE_SPLIT_REGEX).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) {
+            return StaticRouteParseResult(
+                valid = false,
+                error = "请输入有效的静态路由网段或 IP 地址",
+            )
+        }
+
+        val cidrResult: Pair<String?, String?> = when {
+            forceIpv6 -> {
+                val target = tokens[0]
+                if (!explicitAction && tokens.size >= 2 && tokens[1].equals("net_gateway", ignoreCase = true)) {
+                    action = VpnRouteAction.Direct
+                }
+                parseIpv6TargetToCanonicalCidr(target)
+            }
+
+            fromRouteDirective -> {
+                val first = tokens[0]
+                if (first.contains('/')) {
+                    if (!explicitAction && tokens.size >= 2 && tokens[1].equals("net_gateway", ignoreCase = true)) {
+                        action = VpnRouteAction.Direct
+                    }
+                    parseSingleTokenCidrOrIp(first)
+                } else if (tokens.size == 1) {
+                    parseSingleTokenCidrOrIp(first)
+                } else {
+                    val second = tokens[1]
+                    if (isValidIpv4(first)) {
+                        if (second.lowercase() in OPENVPN_GATEWAY_KEYWORDS) {
+                            if (!explicitAction && second.equals("net_gateway", ignoreCase = true)) {
+                                action = VpnRouteAction.Direct
+                            }
+                            canonicalizeIpv4Cidr(first, 32) to null
+                        } else {
+                            val prefix = ipv4MaskToPrefix(second)
+                            if (prefix == null) {
+                                null to "子网掩码无效（须为连续掩码，如 255.255.255.0）"
+                            } else {
+                                if (!explicitAction && tokens.size >= 3 && tokens[2].equals("net_gateway", ignoreCase = true)) {
+                                    action = VpnRouteAction.Direct
+                                }
+                                canonicalizeIpv4Cidr(first, prefix) to null
+                            }
+                        }
+                    } else if (isValidIpv6(first)) {
+                        if (!explicitAction && second.equals("net_gateway", ignoreCase = true)) {
+                            action = VpnRouteAction.Direct
+                        }
+                        canonicalizeIpv6Cidr(first, 128) to null
+                    } else {
+                        null to "route 指令中的目标 IP 无效：$first"
+                    }
+                }
+            }
+
+            tokens.size == 1 -> parseSingleTokenCidrOrIp(tokens[0])
+
+            tokens.size == 2 -> {
+                val ipToken = tokens[0]
+                val maskToken = tokens[1]
+                if (!isValidIpv4(ipToken)) {
+                    null to "网段加掩码格式仅支持 IPv4 地址，例如 192.168.50.0 255.255.255.0"
+                } else {
+                    val prefix = ipv4MaskToPrefix(maskToken)
+                    if (prefix == null) {
+                        null to "子网掩码无效（须为连续掩码，如 255.255.255.0）"
+                    } else {
+                        canonicalizeIpv4Cidr(ipToken, prefix) to null
+                    }
+                }
+            }
+
+            else -> null to "单条路由包含过多空格分隔项，多条导入请使用「批量粘贴」或 OpenVPN route 指令"
+        }
+
+        val normalizedCidr = cidrResult.first
+        val error = cidrResult.second
+        if (normalizedCidr == null || error != null) {
+            return StaticRouteParseResult(
+                valid = false,
+                error = error ?: "静态路由格式无效",
+            )
+        }
+
+        val finalNote = noteOverride?.trim()?.ifEmpty { null } ?: inlineNote
+        val warning = buildStaticRouteWarning(normalizedCidr, action)
+        return StaticRouteParseResult(
+            valid = true,
+            route = VPNStaticRoute(
+                cidr = normalizedCidr,
+                action = action.id,
+                enabled = true,
+                note = finalNote,
+            ),
+            warning = warning,
+        )
+    }
+
+    /**
+     * 批量解析多行（或逗号分隔）静态路由文本，自动跳过空行与注释行并去重。
+     */
+    fun parseStaticRoutesBatch(
+        raw: String,
+        defaultAction: VpnRouteAction = VpnRouteAction.Vpn,
+    ): StaticRouteBatchParseResult {
+        if (raw.isBlank()) {
+            return StaticRouteBatchParseResult()
+        }
+        val routes = mutableListOf<VPNStaticRoute>()
+        val indexByCidr = LinkedHashMap<String, Int>()
+        val errors = mutableListOf<StaticRouteBatchError>()
+        val warnings = LinkedHashSet<String>()
+
+        val lines = raw.split(NEWLINE_SPLIT_REGEX)
+        lines.forEachIndexed { idx, line ->
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) {
+                return@forEachIndexed
+            }
+
+            val commentIdx = trimmed.indexOfFirst { it == '#' || it == ';' }
+            val bodyPart = if (commentIdx >= 0) trimmed.substring(0, commentIdx).trim() else trimmed
+            val noteSuffix = if (commentIdx >= 0) trimmed.substring(commentIdx).trim() else ""
+
+            val candidates = if (bodyPart.contains(',') && !bodyPart.contains('"') && !bodyPart.contains('\'')) {
+                bodyPart.split(',')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .map { item -> if (noteSuffix.isNotEmpty()) "$item $noteSuffix" else item }
+            } else {
+                listOf(trimmed)
+            }
+
+            for (candidate in candidates) {
+                val parsed = parseStaticRouteInput(candidate, defaultAction)
+                if (parsed.valid && parsed.route != null) {
+                    val route = parsed.route
+                    val key = route.cidr.lowercase()
+                    val existingIdx = indexByCidr[key]
+                    if (existingIdx == null) {
+                        indexByCidr[key] = routes.size
+                        routes.add(route)
+                    } else {
+                        val prev = routes[existingIdx]
+                        routes[existingIdx] = prev.copy(
+                            action = route.action,
+                            note = route.note.ifBlank { prev.note },
+                        )
+                    }
+                    if (!parsed.warning.isNullOrBlank()) {
+                        warnings.add(parsed.warning)
+                    }
+                } else {
+                    errors.add(
+                        StaticRouteBatchError(
+                            lineNumber = idx + 1,
+                            rawLine = candidate,
+                            error = parsed.error ?: "静态路由格式无效",
+                        ),
+                    )
+                }
+            }
+        }
+
+        return StaticRouteBatchParseResult(
+            routes = routes,
+            errors = errors,
+            warnings = warnings.toList(),
+        )
+    }
+
+    private fun buildStaticRouteWarning(cidr: String, action: VpnRouteAction): String? {
+        if (!isBroadPublicCidr(cidr)) return null
+        return when (action) {
+            VpnRouteAction.Vpn -> {
+                if (cidr.startsWith("0.0.0.0")) {
+                    "0.0.0.0/0 会匹配全部 IPv4 流量；如需全部流量走此隧道，建议直接切换「全局接管」模式"
+                } else {
+                    "::/0 会匹配全部 IPv6 流量；如需全部流量走此隧道，建议直接切换「全局接管」模式"
+                }
+            }
+            VpnRouteAction.Direct -> {
+                "排除 $cidr 会使默认全部流量直连，请确认是否仅需排除特定局域网段"
+            }
+        }
+    }
+
+    private fun parseIpv6TargetToCanonicalCidr(token: String): Pair<String?, String?> {
+        val slashIdx = token.indexOf('/')
+        if (slashIdx < 0) {
+            return if (isValidIpv6(token)) {
+                canonicalizeIpv6Cidr(token, 128) to null
+            } else {
+                null to "route-ipv6 指令仅支持有效的 IPv6 地址或前缀，例如 fd00::/48"
+            }
+        }
+        if (slashIdx != token.lastIndexOf('/')) {
+            return null to "IPv6 前缀格式无效，不能包含多个斜杠"
+        }
+        val ipPart = token.substring(0, slashIdx)
+        val prefixPart = token.substring(slashIdx + 1)
+        if (!isValidIpv6(ipPart)) {
+            return null to "route-ipv6 指令中的 IPv6 地址无效：$ipPart"
+        }
+        if (!IPV4_PART_REGEX.matches(prefixPart)) {
+            return null to "IPv6 前缀长度必须为 0 到 128 之间的整数"
+        }
+        val prefix = prefixPart.toIntOrNull()
+            ?: return null to "IPv6 前缀长度无效"
+        if (prefix !in 0..128) {
+            return null to "IPv6 前缀长度须在 0 到 128 之间"
+        }
+        return canonicalizeIpv6Cidr(ipPart, prefix) to null
+    }
+
+    private fun parseSingleTokenCidrOrIp(token: String): Pair<String?, String?> {
+        val slashIdx = token.indexOf('/')
+        if (slashIdx < 0) {
+            return when {
+                isValidIpv4(token) -> canonicalizeIpv4Cidr(token, 32) to null
+                isValidIpv6(token) -> canonicalizeIpv6Cidr(token, 128) to null
+                else -> null to "格式无效，支持 CIDR（10.20.0.0/16）、掩码（192.168.50.0 255.255.255.0）或单 IP"
+            }
+        }
+        if (slashIdx != token.lastIndexOf('/')) {
+            return null to "网段格式无效，不能包含多个斜杠"
+        }
+        val ipPart = token.substring(0, slashIdx)
+        val maskPart = token.substring(slashIdx + 1)
+        if (maskPart.isEmpty()) {
+            return null to "斜杠后缺少掩码长度或子网掩码，例如 192.168.50.0/24"
+        }
+
+        if (isValidIpv4(ipPart)) {
+            if (maskPart.contains('.')) {
+                val prefix = ipv4MaskToPrefix(maskPart)
+                    ?: return null to "子网掩码无效（须为连续掩码，如 255.255.255.0）"
+                return canonicalizeIpv4Cidr(ipPart, prefix) to null
+            }
+            if (!IPV4_PART_REGEX.matches(maskPart)) {
+                return null to "掩码前缀必须为非负整数（如 /24）或点分掩码（如 /255.255.255.0）"
+            }
+            val prefix = maskPart.toIntOrNull()
+                ?: return null to "掩码前缀格式无效"
+            if (prefix !in 0..32) {
+                return null to "IPv4 掩码长度须在 0 到 32 之间"
+            }
+            return canonicalizeIpv4Cidr(ipPart, prefix) to null
+        }
+
+        if (isValidIpv6(ipPart)) {
+            if (!IPV4_PART_REGEX.matches(maskPart)) {
+                return null to "IPv6 前缀长度必须为 0 到 128 之间的整数"
+            }
+            val prefix = maskPart.toIntOrNull()
+                ?: return null to "IPv6 前缀长度无效"
+            if (prefix !in 0..128) {
+                return null to "IPv6 前缀长度须在 0 到 128 之间"
+            }
+            return canonicalizeIpv6Cidr(ipPart, prefix) to null
+        }
+
+        return null to "IP 地址无效，请检查格式（如 10.20.0.0/16 或 fd00::/48）"
+    }
+
+    private fun parseIpv4ToLong(ip: String): Long? {
+        val parts = ip.split('.')
+        if (parts.size != 4) return null
+        var value = 0L
+        for (part in parts) {
+            if (!IPV4_PART_REGEX.matches(part)) return null
+            if (part.length > 1 && part.startsWith('0')) return null
+            val octet = part.toIntOrNull() ?: return null
+            if (octet !in 0..255) return null
+            value = (value shl 8) or octet.toLong()
+        }
+        return value
+    }
+
+    private fun formatIpv4FromLong(value: Long): String {
+        val a = (value ushr 24) and 0xFFL
+        val b = (value ushr 16) and 0xFFL
+        val c = (value ushr 8) and 0xFFL
+        val d = value and 0xFFL
+        return "$a.$b.$c.$d"
+    }
+
+    private fun ipv4MaskToPrefix(maskStr: String): Int? {
+        val mask = parseIpv4ToLong(maskStr) ?: return null
+        if (mask == 0L) return 0
+        val inv = mask.inv() and 0xFFFFFFFFL
+        if ((inv and (inv + 1L)) != 0L) return null
+        return java.lang.Long.bitCount(mask)
+    }
+
+    private fun canonicalizeIpv4Cidr(ip: String, prefix: Int): String {
+        val raw = parseIpv4ToLong(ip) ?: return "$ip/$prefix"
+        val mask = if (prefix == 0) 0L else (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
+        val network = raw and mask
+        return "${formatIpv4FromLong(network)}/$prefix"
+    }
+
+    private fun parseIpv6ToGroups(raw: String): IntArray? {
+        val addr = raw.removePrefix("[").removeSuffix("]")
+        if (addr.isEmpty() || !addr.contains(':') || addr.contains(":::")) return null
+        val doubleColonParts = addr.split("::")
+        if (doubleColonParts.size > 2) return null
+
+        fun parseSegment(segment: String, allowEmbeddedIpv4: Boolean): List<Int>? {
+            if (segment.isEmpty()) return emptyList()
+            val parts = segment.split(':')
+            val out = ArrayList<Int>(parts.size + 1)
+            for (i in parts.indices) {
+                val part = parts[i]
+                if (part.isEmpty()) return null
+                if (allowEmbeddedIpv4 && i == parts.lastIndex && part.contains('.')) {
+                    val v4 = parseIpv4ToLong(part) ?: return null
+                    out.add(((v4 ushr 16) and 0xFFFFL).toInt())
+                    out.add((v4 and 0xFFFFL).toInt())
+                } else {
+                    if (!IPV6_GROUP_REGEX.matches(part)) return null
+                    out.add(part.toInt(16))
+                }
+            }
+            return out
+        }
+
+        if (doubleColonParts.size == 1) {
+            val groups = parseSegment(doubleColonParts[0], allowEmbeddedIpv4 = true) ?: return null
+            if (groups.size != 8) return null
+            return IntArray(8) { groups[it] }
+        }
+
+        val left = parseSegment(doubleColonParts[0], allowEmbeddedIpv4 = false) ?: return null
+        val right = parseSegment(doubleColonParts[1], allowEmbeddedIpv4 = true) ?: return null
+        if (left.size + right.size >= 8) return null
+        val zeroCount = 8 - left.size - right.size
+        val result = IntArray(8)
+        var idx = 0
+        for (g in left) result[idx++] = g
+        idx += zeroCount
+        for (g in right) result[idx++] = g
+        return result
+    }
+
+    private fun formatIpv6Groups(groups: IntArray): String {
+        var bestStart = -1
+        var bestLen = 0
+        var curStart = -1
+        var curLen = 0
+        for (i in 0 until 8) {
+            if (groups[i] == 0) {
+                if (curStart == -1) {
+                    curStart = i
+                    curLen = 1
+                } else {
+                    curLen++
+                }
+                if (curLen > bestLen) {
+                    bestStart = curStart
+                    bestLen = curLen
+                }
+            } else {
+                curStart = -1
+                curLen = 0
+            }
+        }
+        if (bestLen < 2) {
+            bestStart = -1
+            bestLen = 0
+        }
+        val sb = StringBuilder()
+        var i = 0
+        while (i < 8) {
+            if (i == bestStart) {
+                sb.append("::")
+                i += bestLen
+                continue
+            }
+            if (i > 0 && i != bestStart + bestLen) {
+                sb.append(':')
+            }
+            sb.append(groups[i].toString(16))
+            i++
+        }
+        return sb.toString()
+    }
+
+    private fun canonicalizeIpv6Cidr(ip: String, prefix: Int): String {
+        val groups = parseIpv6ToGroups(ip)
+            ?: return "${ip.removePrefix("[").removeSuffix("]").lowercase()}/$prefix"
+        for (i in 0 until 8) {
+            val bits = (prefix - i * 16).coerceIn(0, 16)
+            val mask = if (bits == 0) 0 else (0xFFFF shl (16 - bits)) and 0xFFFF
+            groups[i] = groups[i] and mask
+        }
+        return "${formatIpv6Groups(groups)}/$prefix"
     }
 }

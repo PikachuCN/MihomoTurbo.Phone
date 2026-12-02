@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -445,5 +447,379 @@ func TestManagerLivePureProxyLifecycle(t *testing.T) {
 	stopSt, err := mgr.Stop()
 	if err != nil || stopSt.Running {
 		t.Fatalf("Manager.Stop failed: err=%v status=%+v", err, stopSt)
+	}
+}
+
+func TestParseProcSmapsRollupPSS(t *testing.T) {
+	realSample := `558c0c200000-7ffd6f220000 ---p 00000000 00:00 0                          [rollup]
+Rss:               65432 kB
+Pss_Dirty:         18432 kB
+Pss_Anon:          18000 kB
+Pss:               24576 kB
+Pss_File:           6576 kB
+Pss_Shmem:             0 kB
+Shared_Clean:      40000 kB
+Private_Dirty:     18000 kB
+`
+	cases := []struct {
+		name string
+		raw  string
+		want uint64
+	}{
+		{name: "real_smaps_rollup", raw: realSample, want: 24576 * 1024},
+		{name: "tab_and_crlf", raw: "Rss:\t1000 kB\r\nPss:\t  4096 KB\r\n", want: 4096 * 1024},
+		{name: "no_space_after_colon", raw: "Pss:1234 kB\n", want: 1234 * 1024},
+		{name: "unit_omitted", raw: "Pss: 512\n", want: 512 * 1024},
+		{name: "zero_value", raw: "Pss: 0 kB\n", want: 0},
+		{name: "empty_input", raw: "", want: 0},
+		{name: "missing_pss", raw: "Rss: 65432 kB\nPss_Dirty: 18432 kB\n", want: 0},
+		{name: "malformed_non_numeric", raw: "Pss: abc kB\n", want: 0},
+		{name: "malformed_negative", raw: "Pss: -10 kB\n", want: 0},
+		{name: "malformed_empty_value", raw: "Pss:    \n", want: 0},
+		{name: "unexpected_unit", raw: "Pss: 1024 MB\n", want: 0},
+		{name: "uint64_overflow", raw: "Pss: 18446744073709551615 kB\n", want: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseProcSmapsRollupPSS(tc.raw); got != tc.want {
+				t.Fatalf("parseProcSmapsRollupPSS(%s) = %d, want %d", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseProcStatusRssAnon(t *testing.T) {
+	realSample := "Name:\tmihomoturbo\n" +
+		"VmPeak:\t 1234567 kB\n" +
+		"VmSize:\t 1234567 kB\n" +
+		"VmRSS:\t  297000 kB\n" +
+		"RssAnon:\t   38400 kB\n" +
+		"RssFile:\t  258600 kB\n" +
+		"RssShmem:\t       0 kB\n"
+
+	cases := []struct {
+		name string
+		raw  string
+		want uint64
+	}{
+		{name: "real_proc_status", raw: realSample, want: 38400 * 1024},
+		{name: "crlf_spaces", raw: "VmRSS: 200000 kB\r\nRssAnon: 20480 kb\r\n", want: 20480 * 1024},
+		{name: "zero_value", raw: "RssAnon:\t0 kB\n", want: 0},
+		{name: "empty_input", raw: "", want: 0},
+		{name: "missing_field", raw: "VmRSS:\t297000 kB\nRssFile:\t258600 kB\n", want: 0},
+		{name: "malformed_value", raw: "RssAnon:\tinvalid kB\n", want: 0},
+		{name: "unexpected_unit", raw: "RssAnon:\t1024 bytes\n", want: 0},
+		{name: "uint64_overflow", raw: "RssAnon:\t18446744073709551615 kB\n", want: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseProcStatusRssAnon(tc.raw); got != tc.want {
+				t.Fatalf("parseProcStatusRssAnon(%s) = %d, want %d", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMemoryStatsGoRuntimeAndPSS(t *testing.T) {
+	goMem := GetGoRuntimeMemoryBytes()
+	if goMem == 0 {
+		t.Fatalf("expected GetGoRuntimeMemoryBytes() > 0")
+	}
+	pss := GetProcessPSSBytes()
+	if pss == 0 {
+		t.Fatalf("expected GetProcessPSSBytes() > 0")
+	}
+
+	mc := NewMemoryController(true, 64)
+	st := mc.Stats()
+	if st.GoRuntimeBytes == 0 {
+		t.Fatalf("expected MemoryController.Stats().GoRuntimeBytes > 0, got %+v", st)
+	}
+	if st.ProcessPSSBytes == 0 {
+		t.Fatalf("expected MemoryController.Stats().ProcessPSSBytes > 0, got %+v", st)
+	}
+	if st.ProcessRSSBytes == 0 {
+		t.Fatalf("expected MemoryController.Stats().ProcessRSSBytes > 0, got %+v", st)
+	}
+
+	// Verify freed bytes estimation precedence: max(goFreed, pssFreed), fallback to rssFreed.
+	if got := computeFreedBytesEstimate(40<<20, 25<<20, 50<<20, 40<<20, 200<<20, 195<<20); got != 15<<20 {
+		t.Fatalf("expected goFreed (15 MiB), got %d", got)
+	}
+	if got := computeFreedBytesEstimate(40<<20, 38<<20, 50<<20, 35<<20, 200<<20, 200<<20); got != 15<<20 {
+		t.Fatalf("expected pssFreed (15 MiB), got %d", got)
+	}
+	if got := computeFreedBytesEstimate(40<<20, 41<<20, 50<<20, 50<<20, 200<<20, 190<<20); got != 10<<20 {
+		t.Fatalf("expected fallback rssFreed (10 MiB), got %d", got)
+	}
+	if got := computeFreedBytesEstimate(40<<20, 45<<20, 50<<20, 55<<20, 200<<20, 205<<20); got != 0 {
+		t.Fatalf("expected 0 when no metric dropped, got %d", got)
+	}
+
+	opt := mc.OptimizeNow("memory_metrics_test")
+	if opt.GoRuntimeBytes == 0 || opt.ProcessPSSBytes == 0 || opt.ProcessRSSBytes == 0 {
+		t.Fatalf("expected non-zero memory fields after OptimizeNow, got %+v", opt)
+	}
+	if opt.LastTrimReason != "memory_metrics_test" || opt.LastTrimmedAt == "" {
+		t.Fatalf("expected trim metadata populated after OptimizeNow, got %+v", opt)
+	}
+
+	// Verify exact JSON field names expected by Android CoreModels.kt.
+	rawStats, err := json.Marshal(opt)
+	if err != nil {
+		t.Fatalf("marshal MemoryStats failed: %v", err)
+	}
+	var statsMap map[string]any
+	if err := json.Unmarshal(rawStats, &statsMap); err != nil {
+		t.Fatalf("unmarshal MemoryStats map failed: %v", err)
+	}
+	for _, key := range []string{"processRssBytes", "processPssBytes", "goRuntimeBytes"} {
+		if _, ok := statsMap[key]; !ok {
+			t.Fatalf("missing expected MemoryStats JSON key %q in %s", key, string(rawStats))
+		}
+	}
+
+	sample := model.ProxyTrafficSample{
+		Timestamp:      "2026-12-02T12:00:00Z",
+		MemoryRSSBytes: 200 << 20,
+		MemoryGoBytes:  28 << 20,
+		MemoryPSSBytes: 42 << 20,
+	}
+	rawSample, err := json.Marshal(sample)
+	if err != nil {
+		t.Fatalf("marshal ProxyTrafficSample failed: %v", err)
+	}
+	var sampleMap map[string]any
+	if err := json.Unmarshal(rawSample, &sampleMap); err != nil {
+		t.Fatalf("unmarshal ProxyTrafficSample map failed: %v", err)
+	}
+	for _, key := range []string{"memoryRssBytes", "memoryGoBytes", "memoryPssBytes"} {
+		if _, ok := sampleMap[key]; !ok {
+			t.Fatalf("missing expected ProxyTrafficSample JSON key %q in %s", key, string(rawSample))
+		}
+	}
+}
+
+func TestManagerTrafficSampleMemoryMetrics(t *testing.T) {
+	homeDir := t.TempDir()
+	cfg := model.DefaultMobileConfig()
+	cfg.MixedPort = allocateFreePort(t)
+	cfg.TunEnabled = false
+
+	mgr := NewManager(homeDir, cfg)
+	t.Cleanup(func() {
+		_, _ = mgr.Stop()
+	})
+
+	sampleCh := make(chan model.ProxyTrafficSample, 4)
+	mgr.SetOnTrafficSample(func(s model.ProxyTrafficSample) {
+		select {
+		case sampleCh <- s:
+		default:
+		}
+	})
+
+	input := BuildInput{
+		Nodes:  sampleNodes(),
+		Config: cfg,
+		TunFD:  0,
+	}
+	if _, err := mgr.Start(context.Background(), 0, input); err != nil {
+		t.Fatalf("Manager.Start failed: %v", err)
+	}
+
+	select {
+	case s := <-sampleCh:
+		if s.MemoryGoBytes == 0 {
+			t.Fatalf("expected traffic sample MemoryGoBytes > 0, got %+v", s)
+		}
+		if s.MemoryPSSBytes == 0 {
+			t.Fatalf("expected traffic sample MemoryPSSBytes > 0, got %+v", s)
+		}
+		if s.MemoryRSSBytes == 0 {
+			t.Fatalf("expected traffic sample MemoryRSSBytes > 0, got %+v", s)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for first 1-second traffic sample")
+	}
+}
+
+func TestBuildRuntimeConfigMultiTunnelTiersExcludeFakeIPAndGlobal(t *testing.T) {
+	if err := InitHomeDir(t.TempDir()); err != nil {
+		t.Fatalf("InitHomeDir failed: %v", err)
+	}
+
+	makeWG := func(id, name string, routing model.VPNRoutingConfig) VPNRuntimeItem {
+		priv := make([]byte, 32)
+		pub := make([]byte, 32)
+		_, _ = rand.Read(priv)
+		_, _ = rand.Read(pub)
+		return VPNRuntimeItem{
+			Profile: model.VPNProfileRecord{
+				ID:       id,
+				Name:     name,
+				Protocol: model.VPNProtocolWireGuard,
+				Enabled:  true,
+				Routing:  routing,
+				WireGuard: &model.WireGuardVPNConfig{
+					Server:    id + ".example.com",
+					Port:      51820,
+					IP:        "10.10.0.2/32",
+					PublicKey: base64.StdEncoding.EncodeToString(pub),
+					UDP:       true,
+				},
+			},
+			Secrets: vpn.VPNSecretBundle{
+				WireGuardPrivateKey: base64.StdEncoding.EncodeToString(priv),
+			},
+		}
+	}
+
+	t1 := makeWG("vpn-split", "分流隧道", model.VPNRoutingConfig{
+		RouteMode: model.VPNRouteModeSplit,
+		StaticRoutes: []model.VPNStaticRoute{
+			{CIDR: "10.20.0.0/16", Action: "vpn", Enabled: true},
+			{CIDR: "10.20.1.0/24", Action: "direct", Enabled: true},
+		},
+		IntranetDomains:   []string{"corp.internal"},
+		BypassFakeIP:      model.BoolPtr(true),
+		IncludeInVPNGroup: true,
+		IPVersion:         "ipv4-prefer",
+	})
+	t2 := makeWG("vpn-private", "私网隧道", model.VPNRoutingConfig{
+		RouteMode: model.VPNRouteModePrivate,
+		StaticRoutes: []model.VPNStaticRoute{
+			{CIDR: "192.168.1.0/24", Action: "direct", Enabled: true},
+		},
+		IntranetDomains:   []string{"lab.local"},
+		BypassFakeIP:      model.BoolPtr(false),
+		IncludeInVPNGroup: true,
+	})
+	t3 := makeWG("vpn-global", "全局隧道", model.VPNRoutingConfig{
+		RouteMode: model.VPNRouteModeGlobal,
+		StaticRoutes: []model.VPNStaticRoute{
+			{CIDR: "192.168.50.0/24", Action: "direct", Enabled: true},
+		},
+		ResolveRoutes:     true,
+		IncludeInVPNGroup: true,
+	})
+
+	cfg := model.DefaultMobileConfig()
+	cfg.GroupStrategy = "smart"
+	cfg.BypassLan = true
+
+	built, err := BuildRuntimeConfig(BuildInput{
+		Nodes:    sampleNodes(),
+		Config:   cfg,
+		VPNItems: []VPNRuntimeItem{t1, t2, t3},
+		TunFD:    0,
+	})
+	if err != nil {
+		t.Fatalf("BuildRuntimeConfig failed: %v", err)
+	}
+
+	// Real embedded Mihomo parser must accept the entire compiled YAML including NETWORK,TCP/UDP, DIRECT excludes, FakeIPFilter, and ip-version.
+	if _, err := executor.ParseWithBytes([]byte(built.YAML)); err != nil {
+		t.Fatalf("Mihomo executor.ParseWithBytes failed: %v\nYAML:\n%s", err, built.YAML)
+	}
+
+	var doc struct {
+		DNS struct {
+			FakeIPFilter []string `yaml:"fake-ip-filter"`
+		} `yaml:"dns"`
+		Proxies []map[string]any `yaml:"proxies"`
+		Rules   []string         `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal([]byte(built.YAML), &doc); err != nil {
+		t.Fatalf("unmarshal YAML failed: %v", err)
+	}
+
+	// Verify FakeIPFilter injected corp.internal but excluded lab.local (bypassFakeIp=false).
+	if !slices.Contains(doc.DNS.FakeIPFilter, "+.corp.internal") {
+		t.Fatalf("expected +.corp.internal in dns.fake-ip-filter: %v", doc.DNS.FakeIPFilter)
+	}
+	if slices.Contains(doc.DNS.FakeIPFilter, "+.lab.local") {
+		t.Fatalf("expected +.lab.local NOT in dns.fake-ip-filter when bypassFakeIp=false: %v", doc.DNS.FakeIPFilter)
+	}
+
+	// Verify ip-version on Tunnel 1 proxy.
+	foundIPVer := false
+	for _, p := range doc.Proxies {
+		if p["name"] == "分流隧道" && p["ip-version"] == "ipv4-prefer" {
+			foundIPVer = true
+			break
+		}
+	}
+	if !foundIPVer {
+		t.Fatalf("expected ip-version=ipv4-prefer on 分流隧道 proxy")
+	}
+
+	// Verify strict Tier 1 -> Tier 2 -> Tier 3 ordering:
+	idxT1Exclude := slices.Index(doc.Rules, "IP-CIDR,10.20.1.0/24,DIRECT,no-resolve")
+	idxT1Split := slices.Index(doc.Rules, "IP-CIDR,10.20.0.0/16,分流隧道,no-resolve")
+	idxT3Exclude := slices.Index(doc.Rules, "IP-CIDR,192.168.50.0/24,DIRECT") // ResolveRoutes=true => no ",no-resolve"
+	idxT2Private := slices.Index(doc.Rules, "IP-CIDR,10.0.0.0/8,私网隧道,no-resolve")
+	idxSafety := slices.Index(doc.Rules, "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve")
+	idxT3NetTCP := slices.Index(doc.Rules, "NETWORK,TCP,全局隧道")
+	idxT3NetUDP := slices.Index(doc.Rules, "NETWORK,UDP,全局隧道")
+	idxBypassLan := slices.Index(doc.Rules, "GEOIP,LAN,DIRECT,no-resolve")
+
+	for name, idx := range map[string]int{
+		"T1Exclude": idxT1Exclude,
+		"T1Split":   idxT1Split,
+		"T3Exclude": idxT3Exclude,
+		"T2Private": idxT2Private,
+		"Safety":    idxSafety,
+		"T3NetTCP":  idxT3NetTCP,
+		"T3NetUDP":  idxT3NetUDP,
+		"BypassLan": idxBypassLan,
+	} {
+		if idx < 0 {
+			t.Fatalf("missing expected rule %s in compiled rules:\n%s", name, strings.Join(doc.Rules, "\n"))
+		}
+	}
+
+	if !(idxT1Exclude < idxT1Split && idxT1Split < idxT3Exclude && idxT3Exclude < idxT2Private && idxT2Private < idxSafety && idxSafety < idxT3NetTCP && idxT3NetTCP < idxT3NetUDP && idxT3NetUDP < idxBypassLan) {
+		t.Fatalf("tier rule ordering violated: T1Exclude=%d T1Split=%d T3Exclude=%d T2Private=%d Safety=%d T3NetTCP=%d T3NetUDP=%d BypassLan=%d\nrules:\n%s",
+			idxT1Exclude, idxT1Split, idxT3Exclude, idxT2Private, idxSafety, idxT3NetTCP, idxT3NetUDP, idxBypassLan, strings.Join(doc.Rules, "\n"))
+	}
+}
+
+func TestSessionTrafficTotalsAndRingClear(t *testing.T) {
+	mgr := NewManager(t.TempDir(), model.DefaultMobileConfig())
+
+	// Stopped manager always reports zero session totals.
+	if up, down := mgr.sessionTrafficTotals(5000, 9000); up != 0 || down != 0 {
+		t.Fatalf("expected zero totals when stopped, got up=%d down=%d", up, down)
+	}
+
+	mgr.stateMu.Lock()
+	mgr.sessionBaseUpTotal = 1000
+	mgr.sessionBaseDownTotal = 2500
+	mgr.running.Store(true)
+	mgr.stateMu.Unlock()
+
+	up, down := mgr.sessionTrafficTotals(1600, 7500)
+	if up != 600 || down != 5000 {
+		t.Fatalf("expected delta up=600 down=5000, got up=%d down=%d", up, down)
+	}
+
+	// Negative deltas clamp to zero.
+	up2, down2 := mgr.sessionTrafficTotals(200, 100)
+	if up2 != 0 || down2 != 0 {
+		t.Fatalf("expected clamped zero totals, got up=%d down=%d", up2, down2)
+	}
+
+	ring := newTrafficRing(4)
+	ring.Push(model.ProxyTrafficSample{UpTotal: 100, DownTotal: 200})
+	ring.Push(model.ProxyTrafficSample{UpTotal: 300, DownTotal: 400})
+	if len(ring.Snapshot()) != 2 {
+		t.Fatalf("expected 2 samples before clear")
+	}
+	ring.Clear()
+	if len(ring.Snapshot()) != 0 {
+		t.Fatalf("expected empty ring after clear, got %d", len(ring.Snapshot()))
 	}
 }

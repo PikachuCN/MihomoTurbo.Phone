@@ -18,10 +18,13 @@ import com.mihomoturbo.phone.core.ImportVPNOpenVPNRequest
 import com.mihomoturbo.phone.core.ImportVPNWireGuardRequest
 import com.mihomoturbo.phone.core.ImportVPNYamlRequest
 import com.mihomoturbo.phone.core.MemoryStats
+import com.mihomoturbo.phone.core.MobileAppearanceConfig
 import com.mihomoturbo.phone.core.MobileConfig
 import com.mihomoturbo.phone.core.OptimizeMemoryRequest
 import com.mihomoturbo.phone.core.PreviewVPNYamlRequest
 import com.mihomoturbo.phone.core.ProbeVPNRequest
+import com.mihomoturbo.phone.core.PromoteVPNPushedRoutesRequest
+import com.mihomoturbo.phone.core.PromoteVPNPushedRoutesResult
 import com.mihomoturbo.phone.core.ProxyConnectionsSnapshot
 import com.mihomoturbo.phone.core.ProxyDelayResult
 import com.mihomoturbo.phone.core.ProxyGroupView
@@ -42,6 +45,7 @@ import com.mihomoturbo.phone.core.SubscriptionListResult
 import com.mihomoturbo.phone.core.SubscriptionMutationResult
 import com.mihomoturbo.phone.core.SubscriptionSource
 import com.mihomoturbo.phone.core.SubscriptionTemplateSummary
+import com.mihomoturbo.phone.core.SyncVPNPushedRoutesResult
 import com.mihomoturbo.phone.core.TestGroupDelayRequest
 import com.mihomoturbo.phone.core.TestNodeDelayRequest
 import com.mihomoturbo.phone.core.ToggleVPNRequest
@@ -50,15 +54,26 @@ import com.mihomoturbo.phone.core.VPNProbeResult
 import com.mihomoturbo.phone.core.VPNProfileDetail
 import com.mihomoturbo.phone.core.VPNProfileInput
 import com.mihomoturbo.phone.core.VPNProfileSummary
+import com.mihomoturbo.phone.core.VPNRuntimeInfo
 import com.mihomoturbo.phone.core.VPNYAMLPreview
 import com.mihomoturbo.phone.core.VaultKeyResult
 import com.mihomoturbo.phone.core.call
+import com.mihomoturbo.phone.ui.theme.GLASS_PRESET_CUSTOM
+import com.mihomoturbo.phone.ui.theme.MAX_CARD_RADIUS_DP
+import com.mihomoturbo.phone.ui.theme.MAX_GLASS_TRANSPARENCY
+import com.mihomoturbo.phone.ui.theme.MAX_SCRIM_OPACITY
+import com.mihomoturbo.phone.ui.theme.MIN_CARD_RADIUS_DP
+import com.mihomoturbo.phone.ui.theme.MIN_GLASS_TRANSPARENCY
+import com.mihomoturbo.phone.ui.theme.MIN_SCRIM_OPACITY
+import com.mihomoturbo.phone.ui.theme.MihomoSkins
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -104,6 +119,7 @@ data class AppUiState(
     val testingGroup: String? = null,
     val testingNodes: Set<String> = emptySet(),
     val probingVpnIds: Set<String> = emptySet(),
+    val syncingPushedVpnIds: Set<String> = emptySet(),
     val busyAction: String? = null,
     val toastEvent: ToastMessage? = null,
 )
@@ -129,7 +145,7 @@ interface CoreServiceController {
 }
 
 /**
- * 应用级单一状态源，封装与内嵌 Go 核心的全部 42 个 JSON-RPC 交互与 5 类异步事件订阅。
+ * 应用级单一状态源，封装与内嵌 Go 核心的全部 44 个 JSON-RPC 交互与 5 类异步事件订阅。
  */
 class AppStateHolder(
     private val gateway: CoreGateway,
@@ -139,13 +155,16 @@ class AppStateHolder(
     private val serviceController: CoreServiceController,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val callbackDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val appearanceCache: AppearanceSnapshotCache? = null,
 ) {
 
-    private val _uiState = MutableStateFlow(AppUiState())
+    private val _uiState = MutableStateFlow(createInitialUiState(appearanceCache))
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
     private val initMutex = Mutex()
     private val toastSeq = AtomicLong(0L)
+    private val appearanceMutationSeq = AtomicLong(0L)
+    private var appearancePersistJob: Job? = null
 
     init {
         observeCoreEvents()
@@ -195,19 +214,30 @@ class AppStateHolder(
                 onSuccess = { res ->
                     val mergedVaultError = res.vaultError.ifBlank { keyResult.error.orEmpty() }
                         .ifBlank { null }
-                    _uiState.update {
-                        it.copy(
+                    val normalizedConfig = res.config.copy(
+                        appearance = MihomoSkins.normalize(res.config.appearance),
+                    )
+                    var syncedConfig = normalizedConfig
+                    _uiState.update { state ->
+                        val effectiveConfig = if (appearanceMutationSeq.get() > 0L) {
+                            normalizedConfig.copy(appearance = state.config.appearance)
+                        } else {
+                            normalizedConfig
+                        }
+                        syncedConfig = effectiveConfig
+                        state.copy(
                             initialized = true,
                             initializing = false,
                             initError = null,
                             usingKeystoreVault = res.usingKeystoreVault,
                             vaultError = mergedVaultError,
                             status = res.status,
-                            config = res.config,
+                            config = effectiveConfig,
                             geoStatus = res.geoStatus,
                             totalNodeCount = res.nodeCount,
                         )
                     }
+                    appearanceCache?.save(syncedConfig.themeMode, syncedConfig.appearance)
                     refreshInitialSnapshotsLocked()
                     serviceController.syncTile()
                     true
@@ -250,10 +280,25 @@ class AppStateHolder(
             val history = trafficDeferred.await().getOrNull()
             val geo = geoDeferred.await().getOrNull()
 
+            val normalizedConfig = config?.copy(
+                appearance = MihomoSkins.normalize(config.appearance),
+            )
+            var syncedConfig: MobileConfig? = null
             _uiState.update { state ->
+                val effectiveConfig = if (normalizedConfig != null) {
+                    val merged = if (appearanceMutationSeq.get() > 0L && appearancePersistJob?.isActive == true) {
+                        normalizedConfig.copy(appearance = state.config.appearance)
+                    } else {
+                        normalizedConfig
+                    }
+                    syncedConfig = merged
+                    merged
+                } else {
+                    state.config
+                }
                 state.copy(
                     status = status ?: state.status,
-                    config = config ?: state.config,
+                    config = effectiveConfig,
                     groups = groups ?: state.groups,
                     subscriptions = subs?.subscriptions ?: state.subscriptions,
                     subTemplates = subs?.templates ?: state.subTemplates,
@@ -266,6 +311,7 @@ class AppStateHolder(
                     geoStatus = geo ?: state.geoStatus,
                 )
             }
+            syncedConfig?.let { appearanceCache?.save(it.themeMode, it.appearance) }
         }
         serviceController.syncTile()
     }
@@ -676,7 +722,15 @@ class AppStateHolder(
             ).fold(
                 onSuccess = { stats ->
                     _uiState.update { state ->
-                        state.copy(status = state.status.copy(memoryStats = stats))
+                        val nextTraffic = state.latestTraffic.copy(
+                            memoryRssBytes = if (stats.processRssBytes > 0L) stats.processRssBytes else state.latestTraffic.memoryRssBytes,
+                            memoryGoBytes = if (stats.goRuntimeBytes > 0L) stats.goRuntimeBytes else state.latestTraffic.memoryGoBytes,
+                            memoryPssBytes = if (stats.processPssBytes > 0L) stats.processPssBytes else state.latestTraffic.memoryPssBytes,
+                        )
+                        state.copy(
+                            status = state.status.copy(memoryStats = stats),
+                            latestTraffic = nextTraffic,
+                        )
                     }
                     val freedMb = stats.freedBytesEstimate / (1024.0 * 1024.0)
                     val tip = if (freedMb >= 0.1) {
@@ -708,7 +762,126 @@ class AppStateHolder(
     // =========================================================================
 
     fun setThemeMode(themeMode: String) {
-        saveConfig(transform = { it.copy(themeMode = themeMode) })
+        val normalized = normalizeThemeMode(themeMode)
+        if (_uiState.value.initialized) {
+            _uiState.update { state ->
+                val updated = state.config.copy(themeMode = normalized)
+                appearanceCache?.save(updated.themeMode, updated.appearance)
+                state.copy(config = updated)
+            }
+        }
+        saveConfig(transform = { it.copy(themeMode = normalized) })
+    }
+
+    /**
+     * 切换内置皮肤：套用目标皮肤默认光学预设；切换至非默认皮肤且当前为纯色时自动升至液态玻璃。
+     */
+    fun selectSkin(skinId: String) {
+        mutateAppearance(commitImmediately = true) { current ->
+            MihomoSkins.applySkinSelection(current, skinId)
+        }
+    }
+
+    /**
+     * 切换表面材质（"glass" / "mica" / "solid"）。
+     */
+    fun setSurfaceMaterial(material: String) {
+        mutateAppearance(commitImmediately = true) { current ->
+            MihomoSkins.normalize(current.copy(surfaceMaterial = material))
+        }
+    }
+
+    /**
+     * 应用内置光学预设（"clear" / "balanced" / "frosted"）。
+     */
+    fun applyGlassPreset(presetId: String) {
+        mutateAppearance(commitImmediately = true) { current ->
+            MihomoSkins.applyGlassPreset(current, presetId)
+        }
+    }
+
+    /**
+     * 实时微调遮罩强度、卡片通透度与卡片圆角：
+     * 乐观立即更新内存 StateFlow，拖动中按 220ms 防抖落盘，松手（commitImmediately = true）立即落盘。
+     */
+    fun updateAppearanceTuning(
+        scrimOpacity: Int? = null,
+        glassTransparency: Int? = null,
+        cardRadiusDp: Int? = null,
+        commitImmediately: Boolean = false,
+    ) {
+        mutateAppearance(commitImmediately = commitImmediately) { current ->
+            val norm = MihomoSkins.normalize(current)
+            val nextScrim = scrimOpacity?.coerceIn(MIN_SCRIM_OPACITY, MAX_SCRIM_OPACITY) ?: norm.scrimOpacity
+            val nextTransparency = glassTransparency?.coerceIn(
+                MIN_GLASS_TRANSPARENCY,
+                MAX_GLASS_TRANSPARENCY,
+            ) ?: norm.glassTransparency
+            val nextRadius = cardRadiusDp?.coerceIn(MIN_CARD_RADIUS_DP, MAX_CARD_RADIUS_DP) ?: norm.cardRadiusDp
+            val opticalChanged = (scrimOpacity != null && nextScrim != norm.scrimOpacity) ||
+                (glassTransparency != null && nextTransparency != norm.glassTransparency)
+            val nextPreset = if (opticalChanged) GLASS_PRESET_CUSTOM else norm.glassPreset
+            norm.copy(
+                glassPreset = nextPreset,
+                scrimOpacity = nextScrim,
+                glassTransparency = nextTransparency,
+                cardRadiusDp = nextRadius,
+            )
+        }
+    }
+
+    /**
+     * 一键恢复默认外观配置并提示用户。
+     */
+    fun resetAppearance() {
+        mutateAppearance(commitImmediately = true) { MobileAppearanceConfig() }
+        showToast("已恢复默认外观")
+    }
+
+    private fun mutateAppearance(
+        commitImmediately: Boolean,
+        transform: (MobileAppearanceConfig) -> MobileAppearanceConfig,
+    ) {
+        var desiredAppearance = MobileAppearanceConfig()
+        var currentThemeMode = "system"
+        _uiState.update { state ->
+            val nextAppearance = MihomoSkins.normalize(transform(state.config.appearance))
+            desiredAppearance = nextAppearance
+            currentThemeMode = state.config.themeMode
+            state.copy(config = state.config.copy(appearance = nextAppearance))
+        }
+        appearanceCache?.save(currentThemeMode, desiredAppearance)
+
+        val seq = appearanceMutationSeq.incrementAndGet()
+        appearancePersistJob?.cancel()
+        appearancePersistJob = scope.launch {
+            if (!commitImmediately) {
+                delay(APPEARANCE_DEBOUNCE_MS)
+            }
+            if (appearanceMutationSeq.get() != seq) return@launch
+            if (!ensureInitialized()) return@launch
+            if (appearanceMutationSeq.get() != seq) return@launch
+
+            val snapshotConfig = _uiState.value.config.copy(appearance = desiredAppearance)
+            gateway.call<MobileConfig, MobileConfig>(RpcMethods.SAVE_CONFIG, snapshotConfig).fold(
+                onSuccess = { saved ->
+                    val savedAppearance = MihomoSkins.normalize(saved.appearance)
+                    if (appearanceMutationSeq.get() == seq) {
+                        var latestTheme = saved.themeMode
+                        _uiState.update { state ->
+                            latestTheme = state.config.themeMode
+                            state.copy(config = state.config.copy(appearance = savedAppearance))
+                        }
+                        appearanceCache?.save(latestTheme, savedAppearance)
+                    }
+                },
+                onFailure = { err ->
+                    if (appearanceMutationSeq.get() == seq) {
+                        showToast(err.message ?: "保存外观配置失败", isError = true)
+                    }
+                },
+            )
+        }
     }
 
     fun setTunEnabled(enabled: Boolean, onNeedVpnPermission: ((Intent) -> Unit)? = null) {
@@ -773,9 +946,11 @@ class AppStateHolder(
     ) {
         scope.launch {
             if (!ensureInitialized()) return@launch
+            val seqBeforeSave = appearanceMutationSeq.get()
             val prev = _uiState.value.config
             val next = transform(prev)
             val isRunning = _uiState.value.status.running
+            val appearanceOnly = isAppearanceOnlyChange(prev, next)
 
             val switchingTunOnWhileRunning = isRunning && !prev.tunEnabled && next.tunEnabled
             if (switchingTunOnWhileRunning) {
@@ -783,7 +958,21 @@ class AppStateHolder(
                 if (prepareIntent != null) {
                     // 先持久化期望配置，待系统 VPN 权限授予后由 onVpnPermissionResult(..., isReload = true) 重建 TUN
                     gateway.call<MobileConfig, MobileConfig>(RpcMethods.SAVE_CONFIG, next)
-                        .onSuccess { saved -> _uiState.update { it.copy(config = saved) } }
+                        .onSuccess { saved ->
+                            val normalizedSaved = saved.copy(
+                                appearance = MihomoSkins.normalize(saved.appearance),
+                            )
+                            _uiState.update { state ->
+                                val merged = if (appearanceMutationSeq.get() != seqBeforeSave) {
+                                    normalizedSaved.copy(appearance = state.config.appearance)
+                                } else {
+                                    normalizedSaved
+                                }
+                                state.copy(config = merged)
+                            }
+                            val currentCfg = _uiState.value.config
+                            appearanceCache?.save(currentCfg.themeMode, currentCfg.appearance)
+                        }
                     if (onNeedVpnPermission != null) {
                         withContext(callbackDispatcher) {
                             onNeedVpnPermission(prepareIntent)
@@ -797,21 +986,37 @@ class AppStateHolder(
 
             gateway.call<MobileConfig, MobileConfig>(RpcMethods.SAVE_CONFIG, next).fold(
                 onSuccess = { saved ->
-                    _uiState.update { it.copy(config = saved) }
-                    val needsTunRebuild = isRunning && (
-                        prev.tunEnabled != saved.tunEnabled ||
-                            prev.perAppMode != saved.perAppMode ||
-                            prev.perAppPackages != saved.perAppPackages ||
-                            (saved.tunEnabled && prev.ipv6 != saved.ipv6)
-                        )
-                    if (needsTunRebuild) {
-                        serviceController.reloadService()
-                    } else if (isRunning) {
-                        gateway.call<ProxyRuntimeStatus>(RpcMethods.GET_STATUS).onSuccess { st ->
-                            _uiState.update { it.copy(status = st) }
+                    val normalizedSaved = saved.copy(
+                        appearance = MihomoSkins.normalize(saved.appearance),
+                    )
+                    var appliedConfig = normalizedSaved
+                    _uiState.update { state ->
+                        val merged = if (appearanceMutationSeq.get() != seqBeforeSave) {
+                            normalizedSaved.copy(appearance = state.config.appearance)
+                        } else {
+                            normalizedSaved
                         }
+                        appliedConfig = merged
+                        state.copy(config = merged)
                     }
-                    serviceController.syncTile()
+                    appearanceCache?.save(appliedConfig.themeMode, appliedConfig.appearance)
+
+                    if (!appearanceOnly && !isAppearanceOnlyChange(prev, normalizedSaved)) {
+                        val needsTunRebuild = isRunning && (
+                            prev.tunEnabled != normalizedSaved.tunEnabled ||
+                                prev.perAppMode != normalizedSaved.perAppMode ||
+                                prev.perAppPackages != normalizedSaved.perAppPackages ||
+                                (normalizedSaved.tunEnabled && prev.ipv6 != normalizedSaved.ipv6)
+                            )
+                        if (needsTunRebuild) {
+                            serviceController.reloadService()
+                        } else if (isRunning) {
+                            gateway.call<ProxyRuntimeStatus>(RpcMethods.GET_STATUS).onSuccess { st ->
+                                _uiState.update { it.copy(status = st) }
+                            }
+                        }
+                        serviceController.syncTile()
+                    }
                 },
                 onFailure = { err ->
                     showToast(err.message ?: "保存配置失败", isError = true)
@@ -1157,7 +1362,14 @@ class AppStateHolder(
                 onSuccess = { res ->
                     refreshVpnsInternal()
                     val msg = if (res.ok) {
-                        if (res.rttMs > 0) "连通性探活成功（${res.rttMs} ms）" else res.message.ifBlank { "隧道探活成功" }
+                        when {
+                            res.mode.equals("wake", ignoreCase = true) ->
+                                res.message.ifBlank { "组网隧道已唤醒并就绪" }
+                            res.rttMs > 0 ->
+                                "连通性探活成功（${res.rttMs} ms）"
+                            else ->
+                                res.message.ifBlank { "隧道探活成功" }
+                        }
                     } else {
                         res.error.ifBlank { res.message.ifBlank { "隧道探活未通过" } }
                     }
@@ -1165,6 +1377,121 @@ class AppStateHolder(
                 },
                 onFailure = { err ->
                     showToast(err.message ?: "VPN 探活失败", isError = true)
+                },
+            )
+            onResult?.let { cb -> withContext(callbackDispatcher) { cb(result) } }
+        }
+    }
+
+    /**
+     * 主动连接 OpenVPN 服务端执行一次轻量握手，拉取并缓存服务端推送路由与 DNS。
+     */
+    fun syncVpnPushedRoutes(
+        id: String,
+        onResult: ((Result<SyncVPNPushedRoutesResult>) -> Unit)? = null,
+    ) {
+        scope.launch {
+            if (id.isBlank()) {
+                val msg = "请先保存该 VPN 隧道后再拉取服务端推送路由"
+                showToast(msg, isError = true)
+                val fail = Result.failure<SyncVPNPushedRoutesResult>(CoreRpcException(msg))
+                onResult?.let { cb -> withContext(callbackDispatcher) { cb(fail) } }
+                return@launch
+            }
+            if (!ensureInitialized()) {
+                val fail = Result.failure<SyncVPNPushedRoutesResult>(
+                    CoreRpcException(_uiState.value.initError ?: "代理内核尚未初始化"),
+                )
+                onResult?.let { cb -> withContext(callbackDispatcher) { cb(fail) } }
+                return@launch
+            }
+            _uiState.update { it.copy(syncingPushedVpnIds = it.syncingPushedVpnIds + id) }
+            val result = try {
+                gateway.call<IdRequest, SyncVPNPushedRoutesResult>(
+                    RpcMethods.SYNC_VPN_PUSHED_ROUTES,
+                    IdRequest(id = id),
+                )
+            } finally {
+                _uiState.update { it.copy(syncingPushedVpnIds = it.syncingPushedVpnIds - id) }
+            }
+            result.fold(
+                onSuccess = { res ->
+                    refreshVpnsInternal()
+                    refreshStatusInternal()
+                    serviceController.syncTile()
+                    val toastMsg = res.message.trim().ifEmpty {
+                        val routeCount = res.pushed.routes.size
+                        val dnsCount = res.pushed.dns.size
+                        val suffix = if (res.reloaded) "，并已自动生效" else ""
+                        when {
+                            routeCount > 0 && dnsCount > 0 ->
+                                "已捕获服务端推送 $routeCount 条路由与 $dnsCount 个 DNS$suffix"
+                            routeCount > 0 ->
+                                "已捕获服务端推送 $routeCount 条路由$suffix"
+                            dnsCount > 0 ->
+                                "已捕获服务端推送 $dnsCount 个 DNS$suffix"
+                            res.pushed.redirectGateway ->
+                                "服务端推送了全局网关重定向（未推送额外分流网段）"
+                            else -> "握手成功，服务端未推送额外路由或 DNS"
+                        }
+                    }
+                    showToast(toastMsg)
+                },
+                onFailure = { err ->
+                    showToast(err.message ?: "拉取服务端推送路由失败", isError = true)
+                },
+            )
+            onResult?.let { cb -> withContext(callbackDispatcher) { cb(result) } }
+        }
+    }
+
+    /**
+     * 将已缓存的 OpenVPN 服务端推送路由（及可选 DNS）一键固化合并至静态路由表。
+     */
+    fun promoteVpnPushedRoutes(
+        id: String,
+        includeDns: Boolean = true,
+        onResult: ((Result<PromoteVPNPushedRoutesResult>) -> Unit)? = null,
+    ) {
+        scope.launch {
+            if (id.isBlank()) {
+                val msg = "请先保存该 VPN 隧道后再固化服务端推送路由"
+                showToast(msg, isError = true)
+                val fail = Result.failure<PromoteVPNPushedRoutesResult>(CoreRpcException(msg))
+                onResult?.let { cb -> withContext(callbackDispatcher) { cb(fail) } }
+                return@launch
+            }
+            if (!ensureInitialized()) {
+                val fail = Result.failure<PromoteVPNPushedRoutesResult>(
+                    CoreRpcException(_uiState.value.initError ?: "代理内核尚未初始化"),
+                )
+                onResult?.let { cb -> withContext(callbackDispatcher) { cb(fail) } }
+                return@launch
+            }
+            val result = gateway.call<PromoteVPNPushedRoutesRequest, PromoteVPNPushedRoutesResult>(
+                RpcMethods.PROMOTE_VPN_PUSHED_ROUTES,
+                PromoteVPNPushedRoutesRequest(id = id, includeDns = includeDns),
+            )
+            result.fold(
+                onSuccess = { res ->
+                    refreshVpnsInternal()
+                    refreshStatusInternal()
+                    serviceController.syncTile()
+                    val toastMsg = res.message.trim().ifEmpty {
+                        when {
+                            res.addedRoutes > 0 && res.addedDns > 0 ->
+                                "已固化 ${res.addedRoutes} 条静态路由与 ${res.addedDns} 个内网 DNS"
+                            res.addedRoutes > 0 ->
+                                "已固化 ${res.addedRoutes} 条静态路由"
+                            res.addedDns > 0 ->
+                                "已固化 ${res.addedDns} 个内网 DNS"
+                            else -> "服务端推送项均已存在，无需重复固化"
+                        }
+                    }
+                    showToast(toastMsg)
+                },
+                onFailure = { err ->
+                    showToast(err.message ?: "固化服务端推送路由失败", isError = true)
                 },
             )
             onResult?.let { cb -> withContext(callbackDispatcher) { cb(result) } }
@@ -1392,7 +1719,13 @@ class AppStateHolder(
 
         _uiState.update { state ->
             val nextTraffic = if (!nextStatus.running) {
-                state.latestTraffic.copy(upBps = 0L, downBps = 0L, activeConnections = 0)
+                state.latestTraffic.copy(
+                    upBps = 0L,
+                    downBps = 0L,
+                    upTotal = 0L,
+                    downTotal = 0L,
+                    activeConnections = 0,
+                )
             } else {
                 state.latestTraffic
             }
@@ -1414,10 +1747,19 @@ class AppStateHolder(
     private fun handleTrafficSampleEvent(sample: ProxyTrafficSample) {
         _uiState.update { state ->
             val nextHistory = (state.trafficHistory + sample).takeLast(MAX_TRAFFIC_HISTORY)
-            val nextMemStats = if (sample.memoryRssBytes > 0L) {
-                state.status.memoryStats.copy(processRssBytes = sample.memoryRssBytes)
+            val currentMem = state.status.memoryStats
+            val nextMemStats = if (
+                sample.memoryGoBytes > 0L ||
+                sample.memoryPssBytes > 0L ||
+                sample.memoryRssBytes > 0L
+            ) {
+                currentMem.copy(
+                    processRssBytes = if (sample.memoryRssBytes > 0L) sample.memoryRssBytes else currentMem.processRssBytes,
+                    processPssBytes = if (sample.memoryPssBytes > 0L) sample.memoryPssBytes else currentMem.processPssBytes,
+                    goRuntimeBytes = if (sample.memoryGoBytes > 0L) sample.memoryGoBytes else currentMem.goRuntimeBytes,
+                )
             } else {
-                state.status.memoryStats
+                currentMem
             }
             state.copy(
                 latestTraffic = sample,
@@ -1447,13 +1789,24 @@ class AppStateHolder(
 
     private fun handleVpnStatusEvent(
         profileId: String,
-        runtime: com.mihomoturbo.phone.core.VPNRuntimeInfo,
+        runtime: VPNRuntimeInfo,
     ) {
         var matched = false
+        var pushedChanged = false
         _uiState.update { state ->
+            matched = false
+            pushedChanged = false
             val updated = state.vpns.map { summary ->
                 if (summary.id == profileId) {
                     matched = true
+                    val prev = summary.runtime
+                    if (prev.pushedRoutes != runtime.pushedRoutes ||
+                        prev.pushedDns != runtime.pushedDns ||
+                        prev.assignedIps != runtime.assignedIps ||
+                        prev.pushedRedirectGateway != runtime.pushedRedirectGateway
+                    ) {
+                        pushedChanged = true
+                    }
                     summary.copy(runtime = runtime)
                 } else {
                     summary
@@ -1461,7 +1814,7 @@ class AppStateHolder(
             }
             state.copy(vpns = updated)
         }
-        if (!matched && _uiState.value.initialized) {
+        if ((!matched || pushedChanged) && _uiState.value.initialized) {
             scope.launch { refreshVpnsInternal() }
         }
     }
@@ -1546,6 +1899,12 @@ class AppStateHolder(
         }
     }
 
+    private suspend fun refreshStatusInternal() {
+        gateway.call<ProxyRuntimeStatus>(RpcMethods.GET_STATUS).onSuccess { status ->
+            _uiState.update { it.copy(status = status) }
+        }
+    }
+
     private suspend fun refreshVpnsInternal() {
         gateway.call<List<VPNProfileSummary>>(RpcMethods.LIST_VPNS).onSuccess { vpns ->
             _uiState.update { it.copy(vpns = vpns) }
@@ -1555,5 +1914,32 @@ class AppStateHolder(
     companion object {
         const val MAX_TRAFFIC_HISTORY = 60
         const val MAX_LOG_ENTRIES = 300
+        const val APPEARANCE_DEBOUNCE_MS = 220L
+
+        private fun normalizeThemeMode(themeMode: String): String {
+            return when (themeMode.trim().lowercase()) {
+                "light" -> "light"
+                "dark" -> "dark"
+                else -> "system"
+            }
+        }
+
+        private fun isAppearanceOnlyChange(prev: MobileConfig, next: MobileConfig): Boolean {
+            return prev.copy(
+                themeMode = next.themeMode,
+                appearance = next.appearance,
+            ) == next
+        }
+
+        private fun createInitialUiState(cache: AppearanceSnapshotCache?): AppUiState {
+            val snapshot = runCatching { cache?.load() }.getOrNull() ?: return AppUiState()
+            val (themeMode, appearance) = snapshot
+            return AppUiState(
+                config = MobileConfig(
+                    themeMode = normalizeThemeMode(themeMode),
+                    appearance = MihomoSkins.normalize(appearance),
+                ),
+            )
+        }
     }
 }
