@@ -53,7 +53,9 @@
 | Go 核心单元测试 | `go test -tags with_gvisor -count=1 ./...` | **6/6 包全部通过**（覆盖 `model`、`store`、`subscription`、8 协议 `vpn`、`proxycore`、`bridge`） |
 | Android 单元测试 | `.\gradlew.bat :app:testDebugUnitTest` | **13/13 用例全部通过** |
 | Android Lint 静态检查 | `.\gradlew.bat :app:lintDebug` | **0 Error / 0 代码 Warning** |
-| 原生 JNI 与页对齐校验 | `llvm-readelf`（`arm64-v8a` / `x86_64`） | **全部 4 个 LOAD 段 `Align=0x4000`（16KB 页对齐），5 个 JNI 导出符号完整** |
+| 原生 JNI 与页对齐校验 | `llvm-readelf` 与 `zipalign -c -P 16` | **全部 4 个 LOAD 段 `Align=0x4000`（16KB 页对齐），5 个 JNI 导出符号完整** |
+| Android 16 模拟器实机验证 | `x86_64`（`1080x2400 @ 420dpi`）冷启动与端到端导入 | **0 Crash / 0 CheckJNI 报错**，`libmihomocore.so` 16KB 对齐直映加载成功，`vpn_secrets.enc` 磁盘 **0 明文私钥** |
+| 全屏弹窗系统栏优化 | Commit `0c3ea01`（VPN 编辑器 / 分应用 / 连接与日志抽屉） | 消除全屏 `Dialog` 浅色状态栏半透明蒙层并同步深浅系统栏图标，复验单测 13/13、Lint 0 警告、`app-release.apk` 67.34 MB |
 
 ### Release `arm64-v8a` APK 实测体积构成
 
@@ -67,16 +69,58 @@
 
 ---
 
-## 实机界面预览
+## 实机界面预览（Android 16 模拟器）
 
-> 实机与模拟器双主题截图将在后续真机/模拟器视觉截图归档后补充至 `docs/screenshots/` 目录。
+以下截图采集自 Android 16 模拟器（`x86_64`，`1080x2400 @ 420dpi`）真实运行态，覆盖浅色核心四页、深色主题实时切换及冷启动空状态引导，全界面严格零表情符号与 1dp 细线规范。
 
-| 页面 | 浅色模式 | 深色模式 |
-| --- | --- | --- |
-| 首屏「代理」页（精简模式） | 待补充 | 待补充 |
-| 8 协议「VPN 中心」与编辑器 | 待补充 | 待补充 |
-| 「订阅」管理与扫码页 | 待补充 | 待补充 |
-| 「设置」、分应用代理与诊断抽屉 | 待补充 | 待补充 |
+### 核心四页（浅色模式）
+
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <img src="./docs/screenshots/light_proxy.png" alt="浅色代理主页" width="210" />
+      <br />
+      <sub><strong>代理主页（精简模式）</strong><br />核心控制卡、纯手动策略组与多地区节点</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="./docs/screenshots/light_vpn.png" alt="浅色 VPN 中心" width="210" />
+      <br />
+      <sub><strong>VPN 中心（8 协议）</strong><br />WireGuard / Tailscale 隧道卡片与快捷导入</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="./docs/screenshots/light_subscriptions.png" alt="浅色订阅管理" width="210" />
+      <br />
+      <sub><strong>订阅管理与扫码</strong><br />本地 YAML 导入、指纹去重与双策略切换</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="./docs/screenshots/light_settings.png" alt="浅色设置页" width="210" />
+      <br />
+      <sub><strong>设置与分应用代理</strong><br />端口、局域网共享与低内存内核参数</sub>
+    </td>
+  </tr>
+</table>
+
+### 深色模式切换、安全状态与冷启动引导
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="./docs/screenshots/dark_settings.png" alt="深色设置页顶部" width="230" />
+      <br />
+      <sub><strong>深色设置页（顶部）</strong><br />顶栏深浅主题一键实时切换（#09090B / #111114）</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="./docs/screenshots/dark_settings_bottom.png" alt="深色设置页底部" width="230" />
+      <br />
+      <sub><strong>深色设置页（底部）</strong><br />内置 228.5 KB GeoIP 与 Android Keystore AES-256-GCM 状态</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="./docs/screenshots/mt_cold_start.png" alt="浅色冷启动空状态" width="230" />
+      <br />
+      <sub><strong>冷启动空状态引导</strong><br />引导导入订阅或直接启用独立 VPN 模式</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -143,6 +187,7 @@ flowchart TB
 | `android/app/src/main/res/` | 应用多分辨率与自适应图标、中文文案、Edge-to-Edge 深浅主题与备份排除规则 |
 | `scripts/build-core.ps1` | 自动定位本机 Android NDK 并交叉编译 16KB 页对齐与重定位压缩的 `libmihomocore.so` |
 | `scripts/build-apk.ps1` | 串联 Go 单元测试、JNI 核心编译与 Gradle APK 打包并统计体积 |
+| `docs/screenshots/` | Android 16 模拟器实机双主题验收截图归档 |
 
 ---
 
