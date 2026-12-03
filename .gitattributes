@@ -1,0 +1,11 @@
+# 强制统一跨平台换行符，防止 Windows CRLF 导致 Linux CI 中 Shell/Gradle 脚本执行失败
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+android/gradlew text eol=lf
+version.properties text eol=lf
+
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf

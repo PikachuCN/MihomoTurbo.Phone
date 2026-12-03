@@ -1,0 +1,368 @@
+name: 自动编译与发布 Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      bump_type:
+        description: "版本递进方式（auto 将按中文提交类型自动递进）"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - minor
+          - patch
+          - major
+      custom_version:
+        description: "自定义版本号（可选，例如 1.2.0；留空则自动计算）"
+        required: false
+        default: ""
+        type: string
+      include_x86_64:
+        description: "是否额外打包 x86_64 架构 APK（默认仅打包真机 arm64-v8a）"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "以草稿（Draft）形式创建 Release"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "标记为预发布（Pre-release）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mihomoturbo-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: 编译并自动发布 Android Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: 检出仓库与完整标签历史
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: 计算递增版本号与生成发布说明
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_BUMP: ${{ inputs.bump_type || 'auto' }}
+          INPUT_CUSTOM_VERSION: ${{ inputs.custom_version || '' }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin || true
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            CALC_EVENT="workflow_dispatch"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            CALC_EVENT="tag"
+          else
+            CALC_EVENT="push"
+          fi
+
+          NOTES_FILE="$RUNNER_TEMP/release_notes.md"
+          RAW_OUT="$RUNNER_TEMP/version_outputs.txt"
+          rm -f "$NOTES_FILE" "$RAW_OUT"
+
+          python3 scripts/release_version.py \
+            --event "$CALC_EVENT" \
+            --ref-name "$REF_NAME" \
+            --bump "$INPUT_BUMP" \
+            --custom-version "$INPUT_CUSTOM_VERSION" \
+            --repo-slug "$REPO_SLUG" \
+            --notes-file "$NOTES_FILE" \
+            --github-output "$RAW_OUT"
+
+          cat "$RAW_OUT"
+
+          # 解析结果并检查目标标签 Release 是否已存在（幂等防重复发布）
+          SHOULD_RELEASE="$(grep -E '^should_release=' "$RAW_OUT" | cut -d= -f2-)"
+          SKIP_REASON="$(grep -E '^skip_reason=' "$RAW_OUT" | cut -d= -f2- || true)"
+          TAG="$(grep -E '^tag=' "$RAW_OUT" | cut -d= -f2-)"
+
+          if [[ "$SHOULD_RELEASE" == "true" ]]; then
+            if gh release view "$TAG" --repo "$REPO_SLUG" >/dev/null 2>&1; then
+              SHOULD_RELEASE="false"
+              SKIP_REASON="GitHub Release ${TAG} 已存在，自动跳过以避免重复发布"
+              echo "$SKIP_REASON"
+            fi
+          fi
+
+          {
+            echo "should_release=$SHOULD_RELEASE"
+            echo "skip_reason=$SKIP_REASON"
+            grep -E '^(version|tag|version_code|bump_type|prev_tag|commit_count)=' "$RAW_OUT"
+            echo "notes_file=$NOTES_FILE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 记录跳过发布摘要
+        if: steps.version.outputs.should_release != 'true'
+        run: |
+          {
+            echo "### 本次运行未触发 Release 发布"
+            echo ""
+            echo "- 原因：${{ steps.version.outputs.skip_reason }}"
+            echo "- 当前基线版本：\`${{ steps.version.outputs.tag }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 运行版本脚本单元测试
+        if: steps.version.outputs.should_release == 'true'
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+
+      - name: 配置 Go 环境
+        if: steps.version.outputs.should_release == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache: true
+          cache-dependency-path: core/go.sum
+
+      - name: 运行 Go 核心静态检查与单元测试
+        if: steps.version.outputs.should_release == 'true'
+        working-directory: core
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go vet -tags with_gvisor ./...
+          go test -tags with_gvisor -count=1 ./...
+
+      - name: 配置 JDK 21 环境
+        if: steps.version.outputs.should_release == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: 配置 Gradle 缓存
+        if: steps.version.outputs.should_release == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: 就绪 Android SDK 35 与 NDK r27c
+        if: steps.version.outputs.should_release == 'true'
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_VERSION="27.2.12479018"
+          NDK_DIR="$SDK_ROOT/ndk/$NDK_VERSION"
+
+          SDKMANAGER=""
+          for p in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/cmdline-tools/bin/sdkmanager" \
+            "$SDK_ROOT/tools/bin/sdkmanager"; do
+            if [[ -x "$p" ]]; then
+              SDKMANAGER="$p"
+              break
+            fi
+          done
+          if [[ -z "$SDKMANAGER" && -d "$SDK_ROOT/cmdline-tools" ]]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          fi
+
+          NEED_INSTALL=()
+          [[ -d "$SDK_ROOT/platforms/android-35" ]] || NEED_INSTALL+=("platforms;android-35")
+          [[ -d "$SDK_ROOT/build-tools/35.0.0" ]] || NEED_INSTALL+=("build-tools;35.0.0")
+          [[ -d "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" ]] || NEED_INSTALL+=("ndk;$NDK_VERSION")
+
+          if [[ ${#NEED_INSTALL[@]} -gt 0 ]]; then
+            if [[ -z "$SDKMANAGER" ]]; then
+              echo "未找到 sdkmanager，无法安装缺失的 Android SDK/NDK 组件: ${NEED_INSTALL[*]}" >&2
+              exit 1
+            fi
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" --install "${NEED_INSTALL[@]}"
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "已就绪 Android SDK ($SDK_ROOT) 与 NDK ($NDK_DIR)"
+
+      - name: 交叉编译内嵌 Go JNI 核心库 (16KB 页对齐)
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          INCLUDE_X86_64: ${{ inputs.include_x86_64 || false }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build-core.sh android/gradlew
+          if [[ "$INCLUDE_X86_64" == "true" ]]; then
+            bash scripts/build-core.sh --abi all --ndk-path "$ANDROID_NDK_HOME"
+          else
+            bash scripts/build-core.sh --abi arm64-v8a --ndk-path "$ANDROID_NDK_HOME"
+          fi
+
+      - name: 运行 Android 单元测试与 Lint 静态检查
+        if: steps.version.outputs.should_release == 'true'
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug --no-daemon
+
+      - name: 准备 Release 签名密钥
+        id: signing
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$KEYSTORE_B64" && -n "$KEYSTORE_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/mihomoturbo-release.keystore"
+            printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_FILE"
+            chmod 600 "$KEYSTORE_FILE"
+            echo "MIHOMO_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "MIHOMO_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "MIHOMO_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "MIHOMO_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "已启用 GitHub Secrets 正式 Release 签名密钥"
+          else
+            echo "mode=debug-fallback" >> "$GITHUB_OUTPUT"
+            echo "未检测到完整的 Release 签名 Secrets，自动回退为临时 debug 签名"
+          fi
+
+      - name: 打包 Release APK 并计算校验和
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          APP_TAG: ${{ steps.version.outputs.tag }}
+          INCLUDE_X86_64: ${{ inputs.include_x86_64 || false }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          NOTES_FILE: ${{ steps.version.outputs.notes_file }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="$GITHUB_WORKSPACE/dist"
+          rm -rf "$DIST_DIR"
+          mkdir -p "$DIST_DIR"
+
+          build_abi_apk() {
+            local abi="$1"
+            (
+              cd android
+              ./gradlew :app:assembleRelease \
+                -PabiFilter="$abi" \
+                -PappVersionName="$APP_VERSION" \
+                -PappVersionCode="$APP_VERSION_CODE" \
+                --no-daemon
+            )
+            local src_apk="android/app/build/outputs/apk/release/app-release.apk"
+            if [[ ! -f "$src_apk" ]]; then
+              echo "未找到构建产物: $src_apk" >&2
+              exit 1
+            fi
+            local dst_apk="$DIST_DIR/MihomoTurbo-${APP_TAG}-${abi}.apk"
+            cp "$src_apk" "$dst_apk"
+          }
+
+          build_abi_apk "arm64-v8a"
+          if [[ "$INCLUDE_X86_64" == "true" ]]; then
+            build_abi_apk "x86_64"
+          fi
+
+          (
+            cd "$DIST_DIR"
+            sha256sum *.apk > SHA256SUMS.txt
+          )
+
+          # 追加产物清单与校验信息至发布说明
+          {
+            echo ""
+            echo "## 产物清单与校验"
+            echo ""
+            echo "| 文件名 | 目标架构 | 文件体积 | SHA-256 |"
+            echo "| --- | --- | --- | --- |"
+            for apk in "$DIST_DIR"/*.apk; do
+              fname="$(basename "$apk")"
+              if [[ "$fname" == *arm64-v8a* ]]; then
+                arch="arm64-v8a（现代 Android 手机推荐）"
+              elif [[ "$fname" == *x86_64* ]]; then
+                arch="x86_64（模拟器 / x86 平板）"
+              else
+                arch="通用"
+              fi
+              bytes="$(wc -c < "$apk" | tr -d '[:space:]')"
+              mb="$(awk -v b="$bytes" 'BEGIN { printf "%.2f MB", b / (1024 * 1024) }')"
+              sha="$(sha256sum "$apk" | awk '{print $1}')"
+              echo "| \`${fname}\` | ${arch} | ${mb} | \`${sha}\` |"
+            done
+            echo ""
+            echo "## 构建信息"
+            echo ""
+            echo "- 内嵌核心：Mihomo Go 单进程 JNI（\`with_gvisor,cmfa,with_low_memory,no_fake_tcp\`），已通过 16KB ELF 页对齐（\`Align=0x4000\`）与 JNI 符号完整性校验"
+            echo "- 适用系统：Android 8.0 及以上（\`minSdk 26\` / \`targetSdk 35\`，兼容 Android 15/16）"
+            if [[ "$SIGNING_MODE" == "release" ]]; then
+              echo "- 签名状态：正式 Release 密钥签名（支持无缝覆盖升级）"
+            else
+              echo "- 签名状态：临时 Debug 签名（尚未配置仓库签名 Secrets；若跨版本升级提示签名冲突，请先卸载旧版或配置 \`ANDROID_KEYSTORE_BASE64\` 等 4 项 Secrets）"
+            fi
+          } >> "$NOTES_FILE"
+
+          ls -lh "$DIST_DIR"
+
+      - name: 清理临时签名密钥文件
+        if: always()
+        run: rm -f "$RUNNER_TEMP/mihomoturbo-release.keystore"
+
+      - name: 归档构建产物至 Workflow Artifacts
+        if: steps.version.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MihomoTurbo-${{ steps.version.outputs.tag }}
+          path: dist/*
+          retention-days: 30
+
+      - name: 创建 Git 标签并发布 GitHub Release
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_TAG: ${{ steps.version.outputs.tag }}
+          NOTES_FILE: ${{ steps.version.outputs.notes_file }}
+          IS_DRAFT: ${{ inputs.draft || false }}
+          IS_PRERELEASE: ${{ inputs.prerelease || false }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "$IS_DRAFT" == "true" ]]; then
+            EXTRA_ARGS+=(--draft)
+          fi
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          if [[ "$IS_DRAFT" != "true" && "$IS_PRERELEASE" != "true" ]]; then
+            EXTRA_ARGS+=(--latest)
+          fi
+
+          gh release create "$APP_TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "MihomoTurbo $APP_TAG" \
+            --notes-file "$NOTES_FILE" \
+            "${EXTRA_ARGS[@]}"
+
+          {
+            echo "### 已成功发布 MihomoTurbo ${APP_TAG}"
+            echo ""
+            cat "$NOTES_FILE"
+          } >> "$GITHUB_STEP_SUMMARY"

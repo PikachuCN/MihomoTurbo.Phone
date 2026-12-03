@@ -17,7 +17,11 @@ param(
 
     [string]$Abi = "",
 
-    [string]$NdkPath = ""
+    [string]$NdkPath = "",
+
+    [string]$VersionName = "",
+
+    [int]$VersionCode = 0
 )
 
 Set-StrictMode -Version Latest
@@ -56,7 +60,12 @@ $gradleTask = if ($DebugEmulator) { "assembleDebug" } else { "assembleRelease" }
 
 Write-Host "============================================================"
 Write-Host "MihomoTurbo Android 统一构建"
-Write-Host "模式: $buildVariant | 目标 ABI: $targetAbi"
+$versionSummary = if ($VersionName) {
+    if ($VersionCode -gt 0) { "v$($VersionName.TrimStart('v','V')) (code=$VersionCode)" } else { "v$($VersionName.TrimStart('v','V'))" }
+} else {
+    "默认（读取 version.properties）"
+}
+Write-Host "模式: $buildVariant | 目标 ABI: $targetAbi | 版本: $versionSummary"
 Write-Host "============================================================"
 
 # 1. Go 核心静态检查与单元测试
@@ -122,6 +131,13 @@ try {
         }
         $tasks.Add($gradleTask)
         $tasks.Add("-PabiFilter=$targetAbi")
+        if ($VersionName) {
+            $cleanVer = $VersionName.Trim().TrimStart('v', 'V')
+            $tasks.Add("-PappVersionName=$cleanVer")
+        }
+        if ($VersionCode -gt 0) {
+            $tasks.Add("-PappVersionCode=$VersionCode")
+        }
 
         & $gradlew @tasks
         if ($LASTEXITCODE -ne 0) {

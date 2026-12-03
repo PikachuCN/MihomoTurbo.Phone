@@ -185,8 +185,13 @@ flowchart TB
 | `android/` | Android Gradle 工程（Gradle 8.11.1 + AGP 8.7.3 + Kotlin 2.1.0 + Jetpack Compose） |
 | `android/app/src/main/assets/geo/` | 内置轻量 CN+Private `Country.mmdb` 离线地理库（228.5 KB） |
 | `android/app/src/main/res/` | 应用多分辨率与自适应图标、中文文案、Edge-to-Edge 深浅主题与备份排除规则 |
-| `scripts/build-core.ps1` | 自动定位本机 Android NDK 并交叉编译 16KB 页对齐与重定位压缩的 `libmihomocore.so` |
+| `version.properties` | 基线版本配置（首个 Release 与手动大版本跃升下限） |
+| `.github/workflows/` | GitHub Actions 自动编译发版（`release.yml`）与 PR 持续质检（`ci.yml`）流水线 |
+| `scripts/build-core.ps1` | Windows 自动定位本机 Android NDK 并交叉编译 16KB 页对齐与重定位压缩的 `libmihomocore.so` |
+| `scripts/build-core.sh` | Linux / macOS 跨平台 JNI 核心编译脚本（含 16KB 对齐与 5 个 JNI 符号完整性强校验） |
 | `scripts/build-apk.ps1` | 串联 Go 单元测试、JNI 核心编译与 Gradle APK 打包并统计体积 |
+| `scripts/release_version.py` | 基于 Git 标签与中文提交规范的语义化版本号自动递进及 Release Notes 生成引擎 |
+| `scripts/publish-release.ps1` | Windows 一键版本预览、UTF-8 中文提交与触发 GitHub 自动发布辅助脚本 |
 | `docs/screenshots/` | Android 16 模拟器实机双主题验收截图归档 |
 
 ---
@@ -241,6 +246,60 @@ Pop-Location
 ```
 
 若需使用正式签名密钥打包 Release APK，可通过环境变量传入：`MIHOMO_KEYSTORE_PATH`、`MIHOMO_KEYSTORE_PASSWORD`、`MIHOMO_KEY_ALIAS`、`MIHOMO_KEY_PASSWORD`；未提供时自动回退为本地 debug 签名以便直接安装测试。
+
+---
+
+## GitHub 自动编译与 Releases 自动发布
+
+仓库已集成 GitHub Actions 全自动编译与发布流水线（[`.github/workflows/release.yml`](./.github/workflows/release.yml) 与 [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)），每次向 `main` 分支推送代码时自动完成 **Go 单测 -> NDK r27c 交叉编译 16KB 对齐 JNI 核心 -> Android 单测与 Lint -> Release APK 打包 -> 自动递进版本号并发布 GitHub Release（含 SHA-256 校验文件与中文更新日志）**。
+
+### 自动版本号递进规则
+
+版本递进引擎（[`scripts/release_version.py`](./scripts/release_version.py)）以仓库最新 `vX.Y.Z` Git 标签为基线，结合增量提交的中文规范前缀自动推算下一版本，并按 `major * 1_000_000 + minor * 1_000 + patch` 生成严格单调递增的 Android `versionCode`：
+
+| 提交类型 / 触发情形 | 版本号递进规则 | 示例 |
+| --- | --- | --- |
+| 仓库尚无历史 `vX.Y.Z` 标签 | 读取根目录 `version.properties` 首次发布 | `v1.0.0`（`versionCode: 1000000`） |
+| 破坏性变更（`!:` / `！:` 或正文含 `破坏性变更:` / `BREAKING CHANGE:`） | 主版本号 +1（`MAJOR`） | `v1.1.2` -> `v2.0.0` |
+| 新增功能（`新增:` / `新增(...):` / `feat`） | 次版本号 +1（`MINOR`） | `v1.0.0` -> `v1.1.0` -> `v1.2.0` |
+| 修复、优化、重构、构建、维护等代码变更（`修复` / `优化` / `重构` / `构建`） | 修订号 +1（`PATCH`） | `v1.1.0` -> `v1.1.1` |
+| 仅修改文档（全部为 `文档:` 或仅改动 `*.md` / `docs/**`）或包含 `[skip release]` | 自动跳过发布 | 不产生冗余 Release |
+
+### 日常使用方式
+
+1. **直接推送 `main` 自动发版**：按中文规范提交新功能（如 `新增(诊断): ...`）并执行 `git push origin main`，GitHub Actions 将自动递进版本号、打标签并发布最新 Release。
+2. **使用本地一键发布脚本（Windows PowerShell）**：
+   ```powershell
+   # 仅预览下次推送将递进的目标版本号与中文 Release Notes
+   .\scripts\publish-release.ps1 -DryRun
+
+   # 一键暂存改动、UTF-8 中文提交并推送至 main 触发自动编译发版
+   .\scripts\publish-release.ps1 -All -CommitMessage "新增(功能): 描述本次新功能"
+
+   # 如需显式跃升次版本或指定版本号并打标推送
+   .\scripts\publish-release.ps1 -Tag -Bump minor
+   ```
+3. **GitHub 网页端手动触发**：在仓库 `Actions -> 自动编译与发布 Release -> Run workflow` 中支持手动选择递进类型（`auto` / `minor` / `patch` / `major`）、自定义版本号、额外打包 `x86_64` APK 或创建 Draft / Pre-release。
+
+### 配置正式 Release 签名 Secrets（推荐，支持手机端无缝覆盖升级）
+
+未配置签名密钥时，CI 会自动回退为临时 Debug 签名以便立即产出可安装的 APK；但临时签名每次运行均不同，跨版本升级时 Android 会提示签名冲突。建议在 GitHub 仓库 `Settings -> Secrets and variables -> Actions` 中配置以下 4 项 Secrets 以启用持久化正式签名：
+
+| Secret 名称 | 说明 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | `.jks` / `.keystore` 文件的 Base64 编码内容 |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore 仓库密码 |
+| `ANDROID_KEY_ALIAS` | 签名密钥别名（Alias） |
+| `ANDROID_KEY_PASSWORD` | 签名密钥密码 |
+
+本地生成签名密钥并导出 Base64 的参考命令（Windows PowerShell）：
+
+```powershell
+keytool -genkeypair -v -keystore mihomoturbo-release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias mihomoturbo
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("mihomoturbo-release.jks")) | Set-Clipboard
+```
+
+> 请勿将 `.jks` / `.keystore` 文件提交至 Git 仓库（`.gitignore` 已默认排除）。
 
 ---
 

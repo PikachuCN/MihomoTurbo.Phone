@@ -46,3 +46,8 @@ desktop.ini
 *.bak
 .commit_msg*.txt
 commit_msg*.txt
+
+# Python 字节码缓存与发布临时目录
+__pycache__/
+*.py[cod]
+dist/

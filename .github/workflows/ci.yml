@@ -1,0 +1,100 @@
+name: 持续集成质检
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mihomoturbo-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Go 核心、Android 单元测试与 JNI 编译检查
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 运行发布版本脚本单元测试
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+
+      - name: 配置 Go 环境
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache: true
+          cache-dependency-path: core/go.sum
+
+      - name: 运行 Go 核心静态检查与单元测试
+        working-directory: core
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go vet -tags with_gvisor ./...
+          go test -tags with_gvisor -count=1 ./...
+
+      - name: 配置 JDK 21 环境
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: 配置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: 就绪 Android SDK 35 与 NDK r27c
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_VERSION="27.2.12479018"
+          NDK_DIR="$SDK_ROOT/ndk/$NDK_VERSION"
+
+          SDKMANAGER=""
+          for p in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/cmdline-tools/bin/sdkmanager" \
+            "$SDK_ROOT/tools/bin/sdkmanager"; do
+            if [[ -x "$p" ]]; then
+              SDKMANAGER="$p"
+              break
+            fi
+          done
+          if [[ -z "$SDKMANAGER" && -d "$SDK_ROOT/cmdline-tools" ]]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          fi
+
+          NEED_INSTALL=()
+          [[ -d "$SDK_ROOT/platforms/android-35" ]] || NEED_INSTALL+=("platforms;android-35")
+          [[ -d "$SDK_ROOT/build-tools/35.0.0" ]] || NEED_INSTALL+=("build-tools;35.0.0")
+          [[ -d "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" ]] || NEED_INSTALL+=("ndk;$NDK_VERSION")
+
+          if [[ ${#NEED_INSTALL[@]} -gt 0 ]]; then
+            if [[ -z "$SDKMANAGER" ]]; then
+              echo "未找到 sdkmanager，无法安装缺失的 Android SDK/NDK 组件: ${NEED_INSTALL[*]}" >&2
+              exit 1
+            fi
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" --install "${NEED_INSTALL[@]}"
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: 验证 arm64-v8a JNI 核心交叉编译与 16KB 对齐
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build-core.sh android/gradlew
+          bash scripts/build-core.sh --abi arm64-v8a --ndk-path "$ANDROID_NDK_HOME"
+
+      - name: 运行 Android 单元测试与 Lint 静态检查
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug --no-daemon
