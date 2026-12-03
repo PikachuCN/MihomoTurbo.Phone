@@ -7,7 +7,12 @@ import com.mihomoturbo.phone.core.CloseConnectionResult
 import com.mihomoturbo.phone.core.CoreEvent
 import com.mihomoturbo.phone.core.CoreGateway
 import com.mihomoturbo.phone.core.CoreRpcException
+import com.mihomoturbo.phone.core.CustomSiteTestRequest
 import com.mihomoturbo.phone.core.DeleteVPNResult
+import com.mihomoturbo.phone.core.DiagnosticsProgressEvent
+import com.mihomoturbo.phone.core.DiagnosticsRequest
+import com.mihomoturbo.phone.core.DiagnosticsTargetOption
+import com.mihomoturbo.phone.core.ExitRiskReport
 import com.mihomoturbo.phone.core.GeoDBStatus
 import com.mihomoturbo.phone.core.GetLogsRequest
 import com.mihomoturbo.phone.core.IdRequest
@@ -41,6 +46,9 @@ import com.mihomoturbo.phone.core.SelectProxyRequest
 import com.mihomoturbo.phone.core.SetGroupStrategyRequest
 import com.mihomoturbo.phone.core.SetGroupStrategyResult
 import com.mihomoturbo.phone.core.SetModeRequest
+import com.mihomoturbo.phone.core.SiteConnectivityReport
+import com.mihomoturbo.phone.core.SiteRouteItem
+import com.mihomoturbo.phone.core.StreamingReport
 import com.mihomoturbo.phone.core.SubscriptionListResult
 import com.mihomoturbo.phone.core.SubscriptionMutationResult
 import com.mihomoturbo.phone.core.SubscriptionSource
@@ -58,6 +66,8 @@ import com.mihomoturbo.phone.core.VPNRuntimeInfo
 import com.mihomoturbo.phone.core.VPNYAMLPreview
 import com.mihomoturbo.phone.core.VaultKeyResult
 import com.mihomoturbo.phone.core.call
+import com.mihomoturbo.phone.ui.components.cleanNodeDisplayName
+import com.mihomoturbo.phone.ui.diagnostics.evaluatePresetRouteHealth
 import com.mihomoturbo.phone.ui.theme.GLASS_PRESET_CUSTOM
 import com.mihomoturbo.phone.ui.theme.MAX_CARD_RADIUS_DP
 import com.mihomoturbo.phone.ui.theme.MAX_GLASS_TRANSPARENCY
@@ -94,7 +104,40 @@ data class ToastMessage(
 )
 
 /**
- * 全应用单一不可变 UI 状态快照，供全部 4 个主页面、弹窗与系统服务共享订阅。
+ * 出口风险、AI / 流媒体解锁与网站分流诊断的纯内存状态（不额外持久化，随应用生命周期留存）。
+ */
+data class DiagnosticsUiState(
+    val targetKind: String = "active",
+    val selectedTargetId: String = "",
+    val selectedTargetName: String = "",
+    val selectedTargetType: String = "node",
+    val maskIp: Boolean = false,
+    val targetOptions: List<DiagnosticsTargetOption> = emptyList(),
+    val exitRiskReport: ExitRiskReport? = null,
+    val streamingReport: StreamingReport? = null,
+    val siteReport: SiteConnectivityReport? = null,
+    val liveSiteItems: Map<String, SiteRouteItem> = emptyMap(),
+    val siteCompletedCount: Int = 0,
+    val siteTotalCount: Int = 0,
+    val customSiteResults: List<SiteRouteItem> = emptyList(),
+    val testingSiteIds: Set<String> = emptySet(),
+    val runningExitRisk: Boolean = false,
+    val runningStreaming: Boolean = false,
+    val runningSites: Boolean = false,
+    val runningCustomSite: Boolean = false,
+    val exitRiskError: String? = null,
+    val streamingError: String? = null,
+    val siteError: String? = null,
+    val customSiteError: String? = null,
+    val activeExitRunId: String? = null,
+    val activeStreamingRunId: String? = null,
+    val activeSiteRunId: String? = null,
+    val exitProgressMessage: String = "",
+    val streamingProgressMessage: String = "",
+)
+
+/**
+ * 全应用单一不可变 UI 状态快照，供全部 5 个主页面、弹窗与系统服务共享订阅。
  */
 data class AppUiState(
     val initialized: Boolean = false,
@@ -116,6 +159,7 @@ data class AppUiState(
     val connections: ProxyConnectionsSnapshot = ProxyConnectionsSnapshot(),
     val logs: List<ProxyLogEntry> = emptyList(),
     val geoStatus: GeoDBStatus = GeoDBStatus(),
+    val diagnostics: DiagnosticsUiState = DiagnosticsUiState(),
     val testingGroup: String? = null,
     val testingNodes: Set<String> = emptySet(),
     val probingVpnIds: Set<String> = emptySet(),
@@ -145,7 +189,7 @@ interface CoreServiceController {
 }
 
 /**
- * 应用级单一状态源，封装与内嵌 Go 核心的全部 44 个 JSON-RPC 交互与 5 类异步事件订阅。
+ * 应用级单一状态源，封装与内嵌 Go 核心的全部 49 个 JSON-RPC 交互与 6 类异步事件订阅。
  */
 class AppStateHolder(
     private val gateway: CoreGateway,
@@ -164,7 +208,11 @@ class AppStateHolder(
     private val initMutex = Mutex()
     private val toastSeq = AtomicLong(0L)
     private val appearanceMutationSeq = AtomicLong(0L)
+    private val diagRunSeq = AtomicLong(0L)
     private var appearancePersistJob: Job? = null
+    private var exitRiskJob: Job? = null
+    private var streamingJob: Job? = null
+    private var siteMatrixJob: Job? = null
 
     init {
         observeCoreEvents()
@@ -271,6 +319,9 @@ class AppStateHolder(
             val vpnsDeferred = async { gateway.call<List<VPNProfileSummary>>(RpcMethods.LIST_VPNS) }
             val trafficDeferred = async { gateway.call<List<ProxyTrafficSample>>(RpcMethods.GET_TRAFFIC_HISTORY) }
             val geoDeferred = async { gateway.call<GeoDBStatus>(RpcMethods.GET_GEO_STATUS) }
+            val diagTargetsDeferred = async {
+                gateway.call<List<DiagnosticsTargetOption>>(RpcMethods.DIAG_LIST_TARGETS)
+            }
 
             val status = statusDeferred.await().getOrNull()
             val config = configDeferred.await().getOrNull()
@@ -279,6 +330,7 @@ class AppStateHolder(
             val vpns = vpnsDeferred.await().getOrNull()
             val history = trafficDeferred.await().getOrNull()
             val geo = geoDeferred.await().getOrNull()
+            val diagTargets = diagTargetsDeferred.await().getOrNull()
 
             val normalizedConfig = config?.copy(
                 appearance = MihomoSkins.normalize(config.appearance),
@@ -309,6 +361,11 @@ class AppStateHolder(
                     trafficHistory = history?.takeLast(MAX_TRAFFIC_HISTORY) ?: state.trafficHistory,
                     latestTraffic = history?.lastOrNull() ?: state.latestTraffic,
                     geoStatus = geo ?: state.geoStatus,
+                    diagnostics = if (diagTargets != null) {
+                        reconcileDiagTargetOptions(state.diagnostics, diagTargets)
+                    } else {
+                        state.diagnostics
+                    },
                 )
             }
             syncedConfig?.let { appearanceCache?.save(it.themeMode, it.appearance) }
@@ -325,12 +382,16 @@ class AppStateHolder(
             val logsDeferred = async {
                 gateway.call<GetLogsRequest, List<ProxyLogEntry>>(RpcMethods.GET_LOGS, GetLogsRequest(200))
             }
+            val diagTargetsDeferred = async {
+                gateway.call<List<DiagnosticsTargetOption>>(RpcMethods.DIAG_LIST_TARGETS)
+            }
 
             val groups = groupsDeferred.await().getOrNull()
             val subs = subsDeferred.await().getOrNull()
             val vpns = vpnsDeferred.await().getOrNull()
             val history = trafficDeferred.await().getOrNull()
             val logs = logsDeferred.await().getOrNull()
+            val diagTargets = diagTargetsDeferred.await().getOrNull()
 
             _uiState.update { state ->
                 state.copy(
@@ -344,6 +405,11 @@ class AppStateHolder(
                     trafficHistory = history?.takeLast(MAX_TRAFFIC_HISTORY) ?: state.trafficHistory,
                     latestTraffic = history?.lastOrNull() ?: state.latestTraffic,
                     logs = logs?.takeLast(MAX_LOG_ENTRIES) ?: state.logs,
+                    diagnostics = if (diagTargets != null) {
+                        reconcileDiagTargetOptions(state.diagnostics, diagTargets)
+                    } else {
+                        state.diagnostics
+                    },
                 )
             }
         }
@@ -481,6 +547,7 @@ class AppStateHolder(
                 _uiState.update { it.copy(status = status, busyAction = null) }
                 refreshGroupsInternal()
                 refreshVpnsInternal()
+                refreshDiagTargetsInternal()
                 serviceController.syncTile()
             },
             onFailure = { err ->
@@ -532,6 +599,7 @@ class AppStateHolder(
                 }
                 refreshGroupsInternal()
                 refreshVpnsInternal()
+                refreshDiagTargetsInternal()
                 serviceController.syncTile()
             },
             onFailure = { err ->
@@ -599,41 +667,52 @@ class AppStateHolder(
      */
     fun selectProxy(group: String, proxy: String) {
         scope.launch {
-            if (!ensureInitialized()) return@launch
-            gateway.call<SelectProxyRequest, ProxyRuntimeStatus>(
-                RpcMethods.SELECT_PROXY,
-                SelectProxyRequest(group = group, proxy = proxy),
-            ).fold(
-                onSuccess = { status ->
-                    _uiState.update { state ->
-                        val updatedSelected = state.config.selectedNodes.toMutableMap().apply {
-                            put(group, proxy)
-                        }
-                        val updatedGroups = state.groups.map { g ->
-                            if (g.name == group) {
-                                g.copy(
-                                    now = proxy,
-                                    items = g.items.map { item ->
-                                        item.copy(selected = item.name == proxy)
-                                    },
-                                )
-                            } else {
-                                g
-                            }
-                        }
-                        state.copy(
-                            status = status,
-                            config = state.config.copy(selectedNodes = updatedSelected),
-                            groups = updatedGroups,
-                        )
-                    }
-                    serviceController.syncTile()
-                },
-                onFailure = { err ->
-                    showToast(err.message ?: "切换节点失败", isError = true)
-                },
-            )
+            selectProxyInternal(group = group, proxy = proxy, successToast = null)
         }
+    }
+
+    private suspend fun selectProxyInternal(
+        group: String,
+        proxy: String,
+        successToast: String?,
+    ) {
+        if (!ensureInitialized()) return
+        gateway.call<SelectProxyRequest, ProxyRuntimeStatus>(
+            RpcMethods.SELECT_PROXY,
+            SelectProxyRequest(group = group, proxy = proxy),
+        ).fold(
+            onSuccess = { status ->
+                _uiState.update { state ->
+                    val updatedSelected = state.config.selectedNodes.toMutableMap().apply {
+                        put(group, proxy)
+                    }
+                    val updatedGroups = state.groups.map { g ->
+                        if (g.name == group) {
+                            g.copy(
+                                now = proxy,
+                                items = g.items.map { item ->
+                                    item.copy(selected = item.name == proxy)
+                                },
+                            )
+                        } else {
+                            g
+                        }
+                    }
+                    state.copy(
+                        status = status,
+                        config = state.config.copy(selectedNodes = updatedSelected),
+                        groups = updatedGroups,
+                    )
+                }
+                serviceController.syncTile()
+                if (!successToast.isNullOrBlank()) {
+                    showToast(successToast)
+                }
+            },
+            onFailure = { err ->
+                showToast(err.message ?: "切换节点失败", isError = true)
+            },
+        )
     }
 
     /**
@@ -1098,6 +1177,7 @@ class AppStateHolder(
                 onSuccess = { res ->
                     applySubscriptionMutation(res)
                     refreshGroupsInternal()
+                    refreshDiagTargetsInternal()
                     val subName = res.subscription?.name?.ifBlank { "订阅" } ?: "订阅"
                     showToast("已导入「$subName」（共 ${res.nodeCount} 个有效节点）")
                 },
@@ -1132,6 +1212,7 @@ class AppStateHolder(
                 onSuccess = { res ->
                     applySubscriptionMutation(res)
                     refreshGroupsInternal()
+                    refreshDiagTargetsInternal()
                     val subName = res.subscription?.name?.ifBlank { "文本订阅" } ?: "文本订阅"
                     showToast("已导入「$subName」（共 ${res.nodeCount} 个有效节点）")
                 },
@@ -1155,6 +1236,7 @@ class AppStateHolder(
                     _uiState.update { it.copy(busyAction = null) }
                     applySubscriptionMutation(res)
                     refreshGroupsInternal()
+                    refreshDiagTargetsInternal()
                     val warn = res.warnings.firstOrNull()
                     if (!warn.isNullOrBlank()) {
                         showToast(warn)
@@ -1180,6 +1262,7 @@ class AppStateHolder(
                     _uiState.update { it.copy(busyAction = null) }
                     applySubscriptionMutation(res)
                     refreshGroupsInternal()
+                    refreshDiagTargetsInternal()
                     val warn = res.warnings.firstOrNull()
                     if (!warn.isNullOrBlank()) {
                         showToast(warn)
@@ -1208,6 +1291,7 @@ class AppStateHolder(
                     _uiState.update { it.copy(busyAction = null) }
                     applySubscriptionMutation(res)
                     refreshGroupsInternal()
+                    refreshDiagTargetsInternal()
                     gateway.call<MobileConfig>(RpcMethods.GET_CONFIG).onSuccess { cfg ->
                         _uiState.update { it.copy(config = cfg) }
                     }
@@ -1281,6 +1365,7 @@ class AppStateHolder(
             onSuccess = { detail ->
                 refreshVpnsInternal()
                 refreshGroupsInternal()
+                refreshDiagTargetsInternal()
                 showToast("已保存 VPN 隧道「${detail.profile.name}」")
             },
             onFailure = { err ->
@@ -1303,6 +1388,7 @@ class AppStateHolder(
                         state.copy(vpns = nextList)
                     }
                     refreshGroupsInternal()
+                    refreshDiagTargetsInternal()
                     val actionText = if (enabled) "已启用" else "已停用"
                     showToast("$actionText「${updated.name}」")
                 },
@@ -1325,6 +1411,7 @@ class AppStateHolder(
                         state.copy(vpns = state.vpns.filterNot { it.id == id })
                     }
                     refreshGroupsInternal()
+                    refreshDiagTargetsInternal()
                     showToast("已删除 VPN 隧道")
                 },
                 onFailure = { err ->
@@ -1689,6 +1776,517 @@ class AppStateHolder(
     }
 
     // =========================================================================
+    // 出口 IP 风险检测、AI / 流媒体解锁与网站分流诊断（供 DiagnosticsScreen 调用）
+    // =========================================================================
+
+    fun refreshDiagTargets() {
+        scope.launch {
+            if (!ensureInitialized()) return@launch
+            refreshDiagTargetsInternal()
+        }
+    }
+
+    fun setDiagTarget(
+        kind: String,
+        targetId: String = "",
+        targetName: String = "",
+        targetType: String = "node",
+    ) {
+        val normalizedKind = when (kind.trim().lowercase()) {
+            "node" -> "node"
+            "direct" -> "direct"
+            else -> "active"
+        }
+        val normalizedType = if (targetType.trim().equals("vpn", ignoreCase = true)) "vpn" else "node"
+
+        var targetChanged = false
+        var shouldRefreshOptions = false
+        _uiState.update { state ->
+            val current = state.diagnostics
+            var nextId = targetId.trim()
+            var nextName = targetName.trim()
+            var nextType = normalizedType
+
+            if (normalizedKind == "node") {
+                val matched = current.targetOptions.firstOrNull {
+                    it.id == nextId && it.kind.equals(nextType, ignoreCase = true)
+                } ?: current.targetOptions.firstOrNull { it.id == nextId }
+                if (matched != null) {
+                    nextId = matched.id
+                    nextName = matched.name
+                    nextType = if (matched.kind.equals("vpn", ignoreCase = true)) "vpn" else "node"
+                } else if (nextId.isEmpty()) {
+                    val fallback = current.targetOptions.firstOrNull()
+                    if (fallback != null) {
+                        nextId = fallback.id
+                        nextName = fallback.name
+                        nextType = if (fallback.kind.equals("vpn", ignoreCase = true)) "vpn" else "node"
+                    } else {
+                        shouldRefreshOptions = true
+                    }
+                }
+            } else {
+                nextId = current.selectedTargetId
+                nextName = current.selectedTargetName
+                nextType = current.selectedTargetType
+            }
+
+            targetChanged = current.targetKind != normalizedKind ||
+                (normalizedKind == "node" && (current.selectedTargetId != nextId || current.selectedTargetType != nextType))
+
+            val nextDiag = if (targetChanged) {
+                current.copy(
+                    targetKind = normalizedKind,
+                    selectedTargetId = nextId,
+                    selectedTargetName = nextName,
+                    selectedTargetType = nextType,
+                    runningExitRisk = false,
+                    runningStreaming = false,
+                    runningSites = false,
+                    activeExitRunId = null,
+                    activeStreamingRunId = null,
+                    activeSiteRunId = null,
+                    liveSiteItems = emptyMap(),
+                    siteCompletedCount = 0,
+                    exitProgressMessage = "",
+                    streamingProgressMessage = "",
+                    exitRiskError = null,
+                    streamingError = null,
+                    siteError = null,
+                )
+            } else {
+                current.copy(
+                    targetKind = normalizedKind,
+                    selectedTargetId = nextId,
+                    selectedTargetName = nextName,
+                    selectedTargetType = nextType,
+                )
+            }
+            state.copy(diagnostics = nextDiag)
+        }
+
+        if (targetChanged) {
+            exitRiskJob?.cancel()
+            streamingJob?.cancel()
+            siteMatrixJob?.cancel()
+        }
+        if (shouldRefreshOptions) {
+            refreshDiagTargets()
+        }
+    }
+
+    fun toggleDiagMaskIp() {
+        _uiState.update { state ->
+            state.copy(
+                diagnostics = state.diagnostics.copy(maskIp = !state.diagnostics.maskIp),
+            )
+        }
+    }
+
+    /**
+     * 一键全测：并发拉起「出口与 AI 风控」「流媒体解锁」「20 站高频分流」三个独立任务，先完成先展示。
+     */
+    fun runFullDiagnostics() {
+        scope.launch {
+            if (!ensureInitialized()) return@launch
+            if (!ensureSelectedTargetReadyForNodeMode()) return@launch
+            launchExitRiskCheckInternal()
+            launchStreamingCheckInternal()
+            launchSiteMatrixCheckInternal()
+        }
+    }
+
+    fun runExitRiskCheck() {
+        scope.launch {
+            if (!ensureInitialized()) return@launch
+            if (!ensureSelectedTargetReadyForNodeMode()) return@launch
+            launchExitRiskCheckInternal()
+        }
+    }
+
+    fun runStreamingCheck() {
+        scope.launch {
+            if (!ensureInitialized()) return@launch
+            if (!ensureSelectedTargetReadyForNodeMode()) return@launch
+            launchStreamingCheckInternal()
+        }
+    }
+
+    fun runSiteMatrixCheck() {
+        scope.launch {
+            if (!ensureInitialized()) return@launch
+            if (!ensureSelectedTargetReadyForNodeMode()) return@launch
+            launchSiteMatrixCheckInternal()
+        }
+    }
+
+    fun runCustomSiteCheck(input: String) {
+        val cleaned = input.trim()
+        if (cleaned.isEmpty()) {
+            _uiState.update { state ->
+                state.copy(diagnostics = state.diagnostics.copy(customSiteError = "请输入域名或完整网址"))
+            }
+            return
+        }
+        scope.launch {
+            if (!ensureInitialized()) return@launch
+            if (!ensureSelectedTargetReadyForNodeMode()) return@launch
+            val diag = _uiState.value.diagnostics
+            _uiState.update { state ->
+                state.copy(
+                    diagnostics = state.diagnostics.copy(
+                        runningCustomSite = true,
+                        customSiteError = null,
+                    ),
+                )
+            }
+            val req = CustomSiteTestRequest(
+                input = cleaned,
+                targetKind = diag.targetKind,
+                targetId = if (diag.targetKind == "node") diag.selectedTargetId else "",
+                targetName = if (diag.targetKind == "node") diag.selectedTargetName else "",
+                targetType = if (diag.targetKind == "node") diag.selectedTargetType else "node",
+                timeoutSec = 8,
+            )
+            gateway.call<CustomSiteTestRequest, SiteRouteItem>(
+                RpcMethods.DIAG_CHECK_CUSTOM_SITE,
+                req,
+            ).fold(
+                onSuccess = { item ->
+                    _uiState.update { state ->
+                        val deduped = state.diagnostics.customSiteResults
+                            .filterNot {
+                                (it.url.isNotBlank() && it.url.equals(item.url, ignoreCase = true)) ||
+                                    (it.host.isNotBlank() && it.host.equals(item.host, ignoreCase = true))
+                            }
+                        val nextList = (listOf(item) + deduped).take(MAX_CUSTOM_SITE_RESULTS)
+                        state.copy(
+                            diagnostics = state.diagnostics.copy(
+                                runningCustomSite = false,
+                                customSiteResults = nextList,
+                                customSiteError = null,
+                            ),
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "自定义站点测试失败"
+                    _uiState.update { state ->
+                        state.copy(
+                            diagnostics = state.diagnostics.copy(
+                                runningCustomSite = false,
+                                customSiteError = msg,
+                            ),
+                        )
+                    }
+                    showToast(msg, isError = true)
+                },
+            )
+        }
+    }
+
+    /**
+     * 对 20 站列表中的单个站点执行复测，并原地更新站点行与汇总计数。
+     */
+    fun retestSingleSite(item: SiteRouteItem) {
+        val targetInput = item.url.ifBlank { item.host }.trim()
+        if (targetInput.isEmpty()) return
+        val siteKey = item.id.ifBlank { item.host }
+        scope.launch {
+            if (!ensureInitialized()) return@launch
+            if (!ensureSelectedTargetReadyForNodeMode()) return@launch
+            val diag = _uiState.value.diagnostics
+            _uiState.update { state ->
+                state.copy(
+                    diagnostics = state.diagnostics.copy(
+                        testingSiteIds = state.diagnostics.testingSiteIds + siteKey,
+                    ),
+                )
+            }
+            val req = CustomSiteTestRequest(
+                input = targetInput,
+                targetKind = diag.targetKind,
+                targetId = if (diag.targetKind == "node") diag.selectedTargetId else "",
+                targetName = if (diag.targetKind == "node") diag.selectedTargetName else "",
+                targetType = if (diag.targetKind == "node") diag.selectedTargetType else "node",
+                timeoutSec = 8,
+            )
+            try {
+                gateway.call<CustomSiteTestRequest, SiteRouteItem>(
+                    RpcMethods.DIAG_CHECK_CUSTOM_SITE,
+                    req,
+                ).fold(
+                    onSuccess = { probed ->
+                        val isProxyRunning = _uiState.value.status.running
+                        val shouldRecomputePreset = diag.targetKind == "active" &&
+                            isProxyRunning &&
+                            probed.routeNote != "代理内核未运行" &&
+                            item.expectedRoute.isNotBlank() &&
+                            !item.expectedRoute.equals("any", ignoreCase = true)
+                        val (health, note) = if (shouldRecomputePreset) {
+                            evaluatePresetRouteHealth(item.expectedRoute, probed.route)
+                        } else {
+                            probed.routeHealth to probed.routeNote
+                        }
+                        val merged = probed.copy(
+                            id = item.id.ifBlank { probed.id },
+                            name = item.name.ifBlank { probed.name },
+                            category = item.category.ifBlank { probed.category },
+                            expectedRoute = item.expectedRoute.ifBlank { probed.expectedRoute },
+                            routeHealth = health,
+                            routeNote = note,
+                        )
+                        _uiState.update { state ->
+                            val curDiag = state.diagnostics
+                            val nextReport = curDiag.siteReport?.let { rep ->
+                                val nextItems = rep.items.map { existing ->
+                                    if (existing.id == merged.id || existing.host == merged.host) merged else existing
+                                }
+                                rep.copy(
+                                    items = nextItems,
+                                    totalCount = nextItems.size,
+                                    reachableCount = nextItems.count { it.reachable },
+                                    directCount = nextItems.count { it.route.action.equals("direct", ignoreCase = true) },
+                                    proxyCount = nextItems.count { it.route.action.equals("proxy", ignoreCase = true) },
+                                    warnCount = nextItems.count { it.routeHealth.equals("warn", ignoreCase = true) },
+                                )
+                            }
+                            val nextLive = if (curDiag.liveSiteItems.containsKey(siteKey)) {
+                                curDiag.liveSiteItems + (siteKey to merged)
+                            } else {
+                                curDiag.liveSiteItems
+                            }
+                            state.copy(
+                                diagnostics = curDiag.copy(
+                                    siteReport = nextReport,
+                                    liveSiteItems = nextLive,
+                                ),
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        showToast(err.message ?: "单站复测失败", isError = true)
+                    },
+                )
+            } finally {
+                _uiState.update { state ->
+                    state.copy(
+                        diagnostics = state.diagnostics.copy(
+                            testingSiteIds = state.diagnostics.testingSiteIds - siteKey,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearCustomSiteResults() {
+        _uiState.update { state ->
+            state.copy(
+                diagnostics = state.diagnostics.copy(
+                    customSiteResults = emptyList(),
+                    customSiteError = null,
+                ),
+            )
+        }
+    }
+
+    /**
+     * 将诊断验证通过的节点一键应用至指定手动 select 策略组（如 节点选择 / AI 专用 / 流媒体解锁）。
+     */
+    fun applyDiagnosedNode(groupName: String, proxyName: String) {
+        if (groupName.isBlank() || proxyName.isBlank()) return
+        scope.launch {
+            val cleanName = cleanNodeDisplayName(proxyName)
+            selectProxyInternal(
+                group = groupName,
+                proxy = proxyName,
+                successToast = "已将「$groupName」切换为「$cleanName」",
+            )
+        }
+    }
+
+    private suspend fun ensureSelectedTargetReadyForNodeMode(): Boolean {
+        val current = _uiState.value.diagnostics
+        if (current.targetKind != "node") return true
+        if (current.selectedTargetId.isNotBlank() || current.selectedTargetName.isNotBlank()) return true
+        refreshDiagTargetsInternal()
+        val after = _uiState.value.diagnostics
+        if (after.selectedTargetId.isNotBlank() || after.selectedTargetName.isNotBlank()) return true
+        showToast("暂无可选节点或 VPN 隧道，请先导入订阅或配置 VPN", isError = true)
+        return false
+    }
+
+    private fun buildDiagnosticsRequest(runId: String, timeoutSec: Int): DiagnosticsRequest {
+        val diag = _uiState.value.diagnostics
+        return DiagnosticsRequest(
+            runId = runId,
+            targetKind = diag.targetKind,
+            targetId = if (diag.targetKind == "node") diag.selectedTargetId else "",
+            targetName = if (diag.targetKind == "node") diag.selectedTargetName else "",
+            targetType = if (diag.targetKind == "node") diag.selectedTargetType else "node",
+            timeoutSec = timeoutSec,
+        )
+    }
+
+    private fun launchExitRiskCheckInternal() {
+        exitRiskJob?.cancel()
+        val runId = nextDiagRunId("exit")
+        val req = buildDiagnosticsRequest(runId = runId, timeoutSec = 12)
+        _uiState.update { state ->
+            state.copy(
+                diagnostics = state.diagnostics.copy(
+                    runningExitRisk = true,
+                    exitRiskError = null,
+                    activeExitRunId = runId,
+                    exitProgressMessage = "正在探测真实出口 IP 与 AI 平台...",
+                ),
+            )
+        }
+        exitRiskJob = scope.launch {
+            gateway.call<DiagnosticsRequest, ExitRiskReport>(
+                RpcMethods.DIAG_CHECK_EXIT_RISK,
+                req,
+            ).fold(
+                onSuccess = { report ->
+                    _uiState.update { state ->
+                        if (state.diagnostics.activeExitRunId != runId) return@update state
+                        state.copy(
+                            diagnostics = state.diagnostics.copy(
+                                exitRiskReport = report,
+                                runningExitRisk = false,
+                                exitRiskError = report.error.ifBlank { null },
+                                exitProgressMessage = "",
+                            ),
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "出口 IP 风险检测失败"
+                    _uiState.update { state ->
+                        if (state.diagnostics.activeExitRunId != runId) return@update state
+                        state.copy(
+                            diagnostics = state.diagnostics.copy(
+                                runningExitRisk = false,
+                                exitRiskError = msg,
+                                exitProgressMessage = "",
+                            ),
+                        )
+                    }
+                    showToast(msg, isError = true)
+                },
+            )
+        }
+    }
+
+    private fun launchStreamingCheckInternal() {
+        streamingJob?.cancel()
+        val runId = nextDiagRunId("stream")
+        val req = buildDiagnosticsRequest(runId = runId, timeoutSec = 12)
+        _uiState.update { state ->
+            state.copy(
+                diagnostics = state.diagnostics.copy(
+                    runningStreaming = true,
+                    streamingError = null,
+                    activeStreamingRunId = runId,
+                    streamingProgressMessage = "正在探测六大流媒体解锁状态...",
+                ),
+            )
+        }
+        streamingJob = scope.launch {
+            gateway.call<DiagnosticsRequest, StreamingReport>(
+                RpcMethods.DIAG_CHECK_STREAMING,
+                req,
+            ).fold(
+                onSuccess = { report ->
+                    _uiState.update { state ->
+                        if (state.diagnostics.activeStreamingRunId != runId) return@update state
+                        state.copy(
+                            diagnostics = state.diagnostics.copy(
+                                streamingReport = report,
+                                runningStreaming = false,
+                                streamingError = report.error.ifBlank { null },
+                                streamingProgressMessage = "",
+                            ),
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "流媒体解锁检测失败"
+                    _uiState.update { state ->
+                        if (state.diagnostics.activeStreamingRunId != runId) return@update state
+                        state.copy(
+                            diagnostics = state.diagnostics.copy(
+                                runningStreaming = false,
+                                streamingError = msg,
+                                streamingProgressMessage = "",
+                            ),
+                        )
+                    }
+                    showToast(msg, isError = true)
+                },
+            )
+        }
+    }
+
+    private fun launchSiteMatrixCheckInternal() {
+        siteMatrixJob?.cancel()
+        val runId = nextDiagRunId("sites")
+        val req = buildDiagnosticsRequest(runId = runId, timeoutSec = 10)
+        _uiState.update { state ->
+            state.copy(
+                diagnostics = state.diagnostics.copy(
+                    runningSites = true,
+                    siteError = null,
+                    activeSiteRunId = runId,
+                    liveSiteItems = emptyMap(),
+                    siteCompletedCount = 0,
+                    siteTotalCount = 20,
+                ),
+            )
+        }
+        siteMatrixJob = scope.launch {
+            gateway.call<DiagnosticsRequest, SiteConnectivityReport>(
+                RpcMethods.DIAG_CHECK_SITES,
+                req,
+            ).fold(
+                onSuccess = { report ->
+                    _uiState.update { state ->
+                        if (state.diagnostics.activeSiteRunId != runId) return@update state
+                        state.copy(
+                            diagnostics = state.diagnostics.copy(
+                                siteReport = report,
+                                liveSiteItems = emptyMap(),
+                                siteCompletedCount = report.items.size,
+                                siteTotalCount = report.totalCount.takeIf { it > 0 } ?: report.items.size,
+                                runningSites = false,
+                                siteError = report.error.ifBlank { null },
+                            ),
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "高频网站分流检测失败"
+                    _uiState.update { state ->
+                        if (state.diagnostics.activeSiteRunId != runId) return@update state
+                        state.copy(
+                            diagnostics = state.diagnostics.copy(
+                                runningSites = false,
+                                siteError = msg,
+                            ),
+                        )
+                    }
+                    showToast(msg, isError = true)
+                },
+            )
+        }
+    }
+
+    private fun nextDiagRunId(prefix: String): String {
+        return "$prefix-${diagRunSeq.incrementAndGet()}"
+    }
+
+    // =========================================================================
     // 异步事件消费与内部更新辅助
     // =========================================================================
 
@@ -1701,8 +2299,58 @@ class AppStateHolder(
                     is CoreEvent.ProxyLogs -> handleLogBatchEvent(event.batch.entries)
                     is CoreEvent.VpnStatus -> handleVpnStatusEvent(event.update.profileId, event.update.runtime)
                     is CoreEvent.RealSpeedPeak -> handleRealSpeedPeakEvent(event.record)
+                    is CoreEvent.DiagnosticsProgress -> handleDiagnosticsProgressEvent(event.event)
                     is CoreEvent.Unknown -> Unit
                 }
+            }
+        }
+    }
+
+    private fun handleDiagnosticsProgressEvent(event: DiagnosticsProgressEvent) {
+        val runId = event.runId.trim()
+        if (runId.isEmpty()) return
+        val stage = event.stage.trim().lowercase()
+        _uiState.update { state ->
+            val diag = state.diagnostics
+            when (stage) {
+                "site" -> {
+                    if (diag.activeSiteRunId != runId) return@update state
+                    val nextLive = if (event.siteItem != null) {
+                        val key = event.siteItem.id.ifBlank { event.siteItem.host }
+                        if (key.isNotBlank()) diag.liveSiteItems + (key to event.siteItem) else diag.liveSiteItems
+                    } else {
+                        diag.liveSiteItems
+                    }
+                    val nextCompleted = maxOf(diag.siteCompletedCount, event.completed, nextLive.size)
+                    val nextTotal = if (event.total > 0) event.total else diag.siteTotalCount
+                    state.copy(
+                        diagnostics = diag.copy(
+                            liveSiteItems = nextLive,
+                            siteCompletedCount = nextCompleted,
+                            siteTotalCount = nextTotal,
+                        ),
+                    )
+                }
+
+                "exit_ip", "ai" -> {
+                    if (diag.activeExitRunId != runId) return@update state
+                    state.copy(
+                        diagnostics = diag.copy(
+                            exitProgressMessage = event.message.ifBlank { diag.exitProgressMessage },
+                        ),
+                    )
+                }
+
+                "streaming" -> {
+                    if (diag.activeStreamingRunId != runId) return@update state
+                    state.copy(
+                        diagnostics = diag.copy(
+                            streamingProgressMessage = event.message.ifBlank { diag.streamingProgressMessage },
+                        ),
+                    )
+                }
+
+                else -> state
             }
         }
     }
@@ -1911,9 +2559,45 @@ class AppStateHolder(
         }
     }
 
+    private suspend fun refreshDiagTargetsInternal() {
+        gateway.call<List<DiagnosticsTargetOption>>(RpcMethods.DIAG_LIST_TARGETS).onSuccess { options ->
+            _uiState.update { state ->
+                state.copy(diagnostics = reconcileDiagTargetOptions(state.diagnostics, options))
+            }
+        }
+    }
+
+    private fun reconcileDiagTargetOptions(
+        current: DiagnosticsUiState,
+        options: List<DiagnosticsTargetOption>,
+    ): DiagnosticsUiState {
+        if (options.isEmpty()) {
+            return current.copy(
+                targetOptions = emptyList(),
+                selectedTargetId = "",
+                selectedTargetName = "",
+            )
+        }
+        val matched = if (current.selectedTargetId.isNotBlank()) {
+            options.firstOrNull {
+                it.id == current.selectedTargetId && it.kind.equals(current.selectedTargetType, ignoreCase = true)
+            } ?: options.firstOrNull { it.id == current.selectedTargetId }
+        } else {
+            null
+        }
+        val chosen = matched ?: options.first()
+        return current.copy(
+            targetOptions = options,
+            selectedTargetId = chosen.id,
+            selectedTargetName = chosen.name,
+            selectedTargetType = if (chosen.kind.equals("vpn", ignoreCase = true)) "vpn" else "node",
+        )
+    }
+
     companion object {
         const val MAX_TRAFFIC_HISTORY = 60
         const val MAX_LOG_ENTRIES = 300
+        const val MAX_CUSTOM_SITE_RESULTS = 10
         const val APPEARANCE_DEBOUNCE_MS = 220L
 
         private fun normalizeThemeMode(themeMode: String): String {

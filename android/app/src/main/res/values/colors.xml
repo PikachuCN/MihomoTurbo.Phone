@@ -2,7 +2,7 @@
 <resources>
     <color name="mihomo_root_bg_light">#FBFBFD</color>
     <color name="mihomo_root_bg_dark">#09090B</color>
-    <color name="mihomo_launcher_bg_top">#1C2A41</color>
-    <color name="mihomo_launcher_bg_bottom">#070E1C</color>
+    <color name="mihomo_launcher_bg_top">#FCFDFF</color>
+    <color name="mihomo_launcher_bg_bottom">#E3F0FD</color>
     <color name="mihomo_accent">#2563EB</color>
 </resources>

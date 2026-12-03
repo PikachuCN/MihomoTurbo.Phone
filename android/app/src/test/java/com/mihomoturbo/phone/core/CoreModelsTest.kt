@@ -624,8 +624,156 @@ class CoreModelsTest {
         assertTrue(speedEvent is CoreEvent.RealSpeedPeak)
         assertEquals(88.6, (speedEvent as CoreEvent.RealSpeedPeak).record.downloadMbps, 0.001)
 
+        val diagEvent = parseCoreEvent(
+            CoreEventTypes.DIAGNOSTICS_PROGRESS,
+            """{"runId":"sites-1","stage":"site","completed":3,"total":20,"siteItem":{"id":"baidu","name":"百度","category":"domestic","host":"www.baidu.com","reachable":true,"statusCode":200,"latencyMs":18.5,"route":{"mode":"rule","ruleType":"GEOIP","rulePayload":"CN","ruleDisplay":"GEOIP,CN","outbound":"DIRECT","chains":["DIRECT"],"action":"direct"},"routeHealth":"normal"},"message":"正在探测"}""",
+        )
+        assertTrue(diagEvent is CoreEvent.DiagnosticsProgress)
+        val diagPayload = (diagEvent as CoreEvent.DiagnosticsProgress).event
+        assertEquals("sites-1", diagPayload.runId)
+        assertEquals("site", diagPayload.stage)
+        assertEquals(3, diagPayload.completed)
+        assertEquals(20, diagPayload.total)
+        assertEquals("baidu", diagPayload.siteItem?.id)
+        assertEquals("DIRECT", diagPayload.siteItem?.route?.outbound)
+
         val unknownEvent = parseCoreEvent("custom:event", "{}")
         assertTrue(unknownEvent is CoreEvent.Unknown)
+    }
+
+    @Test
+    fun diagnosticsModels_decodeGoContractWithNullSlicesAndRoundTrip() {
+        assertEquals("diag_list_targets", RpcMethods.DIAG_LIST_TARGETS)
+        assertEquals("diag_check_exit_risk", RpcMethods.DIAG_CHECK_EXIT_RISK)
+        assertEquals("diag_check_streaming", RpcMethods.DIAG_CHECK_STREAMING)
+        assertEquals("diag_check_sites", RpcMethods.DIAG_CHECK_SITES)
+        assertEquals("diag_check_custom_site", RpcMethods.DIAG_CHECK_CUSTOM_SITE)
+        assertEquals("diagnostics:progress", CoreEventTypes.DIAGNOSTICS_PROGRESS)
+
+        val exitJson = """
+            {
+              "generatedAt": "2026-12-02T16:00:00Z",
+              "durationMs": 1245,
+              "targetKind": "active",
+              "targetId": "",
+              "targetName": "当前出口",
+              "viaProxy": true,
+              "primarySlotKey": "main",
+              "aiSlotKey": "ai",
+              "exitSlots": [
+                {
+                  "slotKey": "ai",
+                  "roles": ["AI 专用"],
+                  "groupNames": ["AI 专用"],
+                  "proxyName": "日本 01",
+                  "viaProxy": true,
+                  "exitIp": {
+                    "ip": "203.0.113.10",
+                    "asn": 13335,
+                    "purityScore": 88.5,
+                    "trustScore": 91.0,
+                    "repThreat": 0,
+                    "riskTags": null
+                  },
+                  "purityScore": 88.5,
+                  "riskLevel": "low",
+                  "verdict": "safe",
+                  "verdictTitle": "安全可用",
+                  "riskTags": null,
+                  "positiveTags": ["原生 IP"]
+                }
+              ],
+              "exitIp": {
+                "ip": "203.0.113.10",
+                "countryCode": "JP",
+                "countryNameZh": "日本",
+                "asn": 13335,
+                "purityScore": 88.5,
+                "repThreat": 0,
+                "riskTags": null
+              },
+              "ai": {
+                "chatgpt": {"status": "unlocked", "region": "JP", "regionZh": "日本", "latencyMs": 120.5, "viaProxy": true}
+              },
+              "purityScore": 88.5,
+              "riskLevel": "low",
+              "verdict": "safe",
+              "manualSelectSafe": true,
+              "aiRoutingEnabled": true,
+              "streamingRoutingEnabled": false,
+              "aiUnlockedCount": 1,
+              "aiTotalCount": 5,
+              "suggestions": null
+            }
+        """.trimIndent()
+        val exitReport = CoreJson.decodeFromString(ExitRiskReport.serializer(), exitJson)
+        assertEquals(1245L, exitReport.durationMs)
+        assertEquals(13335L, exitReport.exitIp.asn)
+        assertEquals(88.5, exitReport.purityScore, 0.001)
+        assertTrue(exitReport.exitIp.riskTags.isEmpty())
+        assertTrue(exitReport.suggestions.isEmpty())
+        assertEquals(1, exitReport.exitSlots.size)
+        assertEquals("unlocked", exitReport.ai.chatgpt.status)
+
+        val streamJson = """
+            {
+              "generatedAt": "2026-12-02T16:00:01Z",
+              "durationMs": 980,
+              "targetKind": "active",
+              "streaming": {
+                "netflix": {"status": "originals_only", "region": "SG", "regionZh": "新加坡", "latencyMs": 145.2},
+                "bilibiliHkmotw": {"status": "unlocked", "region": "HK", "regionZh": "香港", "latencyMs": 62.0}
+              },
+              "unlockedCount": 1,
+              "totalCount": 6
+            }
+        """.trimIndent()
+        val streamReport = CoreJson.decodeFromString(StreamingReport.serializer(), streamJson)
+        assertEquals("originals_only", streamReport.streaming.netflix.status)
+        assertEquals("unlocked", streamReport.streaming.bilibiliHkmotw.status)
+        assertEquals(6, streamReport.totalCount)
+
+        val siteJson = """
+            {
+              "generatedAt": "2026-12-02T16:00:02Z",
+              "durationMs": 1500,
+              "proxyRunning": true,
+              "proxyMode": "rule",
+              "totalCount": 1,
+              "reachableCount": 1,
+              "directCount": 0,
+              "proxyCount": 1,
+              "warnCount": 0,
+              "items": [
+                {
+                  "id": "github",
+                  "name": "GitHub",
+                  "category": "social_dev",
+                  "host": "github.com",
+                  "url": "https://github.com/robots.txt",
+                  "expectedRoute": "proxy",
+                  "reachable": true,
+                  "statusCode": 200,
+                  "latencyMs": 91.4,
+                  "route": {
+                    "mode": "rule",
+                    "ruleType": "GEOSITE",
+                    "rulePayload": "github",
+                    "ruleDisplay": "GEOSITE,github",
+                    "targetGroup": "节点选择",
+                    "outbound": "香港 01",
+                    "chains": null,
+                    "action": "proxy"
+                  },
+                  "routeHealth": "normal"
+                }
+              ]
+            }
+        """.trimIndent()
+        val siteReport = CoreJson.decodeFromString(SiteConnectivityReport.serializer(), siteJson)
+        assertEquals(1, siteReport.items.size)
+        assertTrue(siteReport.items.first().route.chains.isEmpty())
+        assertEquals(200, siteReport.items.first().statusCode)
     }
 
     @Test

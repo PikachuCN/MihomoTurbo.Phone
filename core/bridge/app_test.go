@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,6 +22,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/constant"
+
+	"mihomoturbo-phone/core/diagnostics"
 	"mihomoturbo-phone/core/model"
 	"mihomoturbo-phone/core/vpn"
 )
@@ -757,5 +761,317 @@ func TestReconcileWakeAuthProbeResult(t *testing.T) {
 	})
 	if kept.OK || kept.Error != tcpFail.Error {
 		t.Fatalf("expected explicit TCP failure to remain unchanged, got: %+v", kept)
+	}
+}
+
+func TestBridgeDiagnosticsRPCsAndProgressEvents(t *testing.T) {
+	app := NewApp()
+	t.Cleanup(func() {
+		_, _ = app.StopCore()
+	})
+
+	var evMu sync.Mutex
+	var progressEvents []model.DiagnosticsProgressEvent
+	app.SetEventEmitter(func(eventType, payloadJSON string) {
+		if eventType == EventDiagnosticsProgress {
+			var ev model.DiagnosticsProgressEvent
+			if err := json.Unmarshal([]byte(payloadJSON), &ev); err == nil {
+				evMu.Lock()
+				progressEvents = append(progressEvents, ev)
+				evMu.Unlock()
+			}
+		}
+	})
+
+	masterKey := make([]byte, 32)
+	_, _ = rand.Read(masterKey)
+	bundledGeo := filepath.Join("..", "..", "android", "app", "src", "main", "assets", "geo", "Country.mmdb")
+	dataDir := t.TempDir()
+
+	mustDispatch(t, app, "init", map[string]any{
+		"dataDir":              dataDir,
+		"bundledGeoPath":       bundledGeo,
+		"vaultMasterKeyBase64": base64.StdEncoding.EncodeToString(masterKey),
+	})
+
+	// Ephemeral mixed port.
+	cfgRaw := mustDispatch(t, app, "get_config", nil)
+	var cfg model.MobileConfig
+	_ = json.Unmarshal(cfgRaw, &cfg)
+	cfg.MixedPort = freeLocalPort(t)
+	cfg.TunEnabled = false
+	cfg.Mode = "rule"
+	mustDispatch(t, app, "save_config", cfg)
+
+	// Import two nodes (HK + US) and one WireGuard VPN.
+	yamlSub := `
+proxies:
+  - name: "香港诊断节点 01"
+    type: ss
+    server: hk.diag.example.com
+    port: 443
+    cipher: aes-256-gcm
+    password: pass-hk-diag
+    udp: true
+  - name: "美国诊断节点 01"
+    type: trojan
+    server: us.diag.example.com
+    port: 443
+    password: pass-us-diag
+    sni: us.diag.example.com
+`
+	mustDispatch(t, app, "import_sub_text", map[string]any{
+		"name":    "诊断测试订阅",
+		"content": yamlSub,
+	})
+
+	wgPriv := make([]byte, 32)
+	wgPub := make([]byte, 32)
+	_, _ = rand.Read(wgPriv)
+	_, _ = rand.Read(wgPub)
+	mustDispatch(t, app, "save_vpn", model.VPNProfileInput{
+		Name:     "DiagWG",
+		Protocol: model.VPNProtocolWireGuard,
+		Enabled:  true,
+		Routing: model.VPNRoutingConfig{
+			RouteMode:         model.VPNRouteModeSplit,
+			IncludeInVPNGroup: true,
+		},
+		Probe: model.DefaultVPNProbeConfig(),
+		WireGuard: &model.WireGuardVPNConfig{
+			Server:    "wg.diag.example.com",
+			Port:      51820,
+			IP:        "10.66.0.2/32",
+			PublicKey: base64.StdEncoding.EncodeToString(wgPub),
+			UDP:       true,
+		},
+		Secrets: model.VPNSecretsInput{
+			WireGuardPrivateKey: base64.StdEncoding.EncodeToString(wgPriv),
+		},
+	})
+
+	// Start proxy core and assign different nodes to 节点选择 vs AI 专用.
+	mustDispatch(t, app, "start_proxy", map[string]any{"tunFd": 0})
+	mustDispatch(t, app, "select_proxy", map[string]any{"group": "节点选择", "proxy": "香港诊断节点 01"})
+	mustDispatch(t, app, "select_proxy", map[string]any{"group": "AI 专用", "proxy": "美国诊断节点 01"})
+	mustDispatch(t, app, "select_proxy", map[string]any{"group": "流媒体解锁", "proxy": "香港诊断节点 01"})
+
+	// 1. diag_list_targets
+	targetsRaw := mustDispatch(t, app, "diag_list_targets", map[string]any{})
+	var targets []model.DiagnosticsTargetOption
+	if err := json.Unmarshal(targetsRaw, &targets); err != nil {
+		t.Fatalf("decode diag_list_targets: %v", err)
+	}
+	if len(targets) != 3 {
+		t.Fatalf("expected 3 targets (2 nodes + 1 VPN), got %d: %+v", len(targets), targets)
+	}
+	activeCount := 0
+	hasVPN := false
+	for _, opt := range targets {
+		if opt.ActiveInRuntime {
+			activeCount++
+		}
+		if opt.Kind == "vpn" && opt.Protocol == "WireGuard" {
+			hasVPN = true
+		}
+	}
+	if activeCount != 3 || !hasVPN {
+		t.Fatalf("expected all 3 active in runtime including WireGuard VPN, got %+v", targets)
+	}
+
+	// Build pure in-memory HTTP handlers for offline diagnostics execution (zero TCP sockets).
+	makeInMemTransport := func(h http.Handler) http.RoundTripper {
+		return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if err := req.Context().Err(); err != nil {
+				return nil, err
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			resp := rec.Result()
+			resp.Request = req
+			return resp, nil
+		})
+	}
+
+	trHK := makeInMemTransport(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/cf-trace":
+			_, _ = w.Write([]byte("ip=43.249.1.10\nloc=HK\n"))
+		case strings.HasPrefix(r.URL.Path, "/iprisk/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ip":            "43.249.1.10",
+				"is_datacenter": true,
+				"countryCode":   "HK",
+				"trust_score":   60,
+			})
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"countryCode":"HK"}`))
+		}
+	}))
+
+	trUS := makeInMemTransport(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/cf-trace":
+			_, _ = w.Write([]byte("ip=73.88.12.34\nloc=US\n"))
+		case strings.HasPrefix(r.URL.Path, "/iprisk/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ip":            "73.88.12.34",
+				"isResidential": true,
+				"countryCode":   "US",
+				"trust_score":   95,
+				"rpki_status":   "valid",
+			})
+		case r.URL.Path == "/bili":
+			_, _ = w.Write([]byte(`{"code":0,"message":"0"}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"countryCode":"US"}`))
+		}
+	}))
+
+	siteOverrides := make(map[string]string, 20)
+	for _, s := range diagnostics.PresetSites() {
+		siteOverrides[s.ID] = "http://mock.diag/site"
+	}
+
+	app.SetDiagnosticsEndpoints(diagnostics.ProbeEndpoints{
+		ExitCFTraceURL:       "http://mock.diag/cf-trace",
+		ExitIPRiskURL:        "http://mock.diag/iprisk/",
+		ChatGPTTraceURL:      "http://mock.diag/cf-trace",
+		ChatGPTURL:           "http://mock.diag/chatgpt",
+		ClaudeTraceURL:       "http://mock.diag/cf-trace",
+		ClaudeLoginURL:       "http://mock.diag/claude",
+		GeminiURL:            "http://mock.diag/gemini",
+		PerplexityTraceURL:   "http://mock.diag/cf-trace",
+		PerplexityURL:        "http://mock.diag/pplx",
+		CopilotURL:           "http://mock.diag/copilot",
+		NetflixNonOrigURL:    "http://mock.diag/nf",
+		NetflixOrigURL:       "http://mock.diag/nf-orig",
+		DisneyURL:            "http://mock.diag/disney",
+		YouTubeURL:           "http://mock.diag/yt",
+		TikTokURL:            "http://mock.diag/tt",
+		SpotifyURL:           "http://mock.diag/sp",
+		BilibiliHKMOTWURL:    "http://mock.diag/bili",
+		SiteURLOverrides:     siteOverrides,
+		ActiveProxyTransport: trUS,
+		DirectTransport:      trUS,
+		ProxyClientFactory: func(proxyName string, _ constant.Proxy, _ time.Duration) (*http.Client, func()) {
+			if strings.Contains(proxyName, "美国") {
+				return &http.Client{Transport: trUS}, func() {}
+			}
+			return &http.Client{Transport: trHK}, func() {}
+		},
+	})
+
+	// 2. diag_check_exit_risk (active mode -> 2 deduplicated slots: main/streaming=HK, ai=US)
+	exitRaw := mustDispatch(t, app, "diag_check_exit_risk", map[string]any{
+		"runId":      "bridge-exit-1",
+		"targetKind": "active",
+		"timeoutSec": 5,
+	})
+	var exitRep model.ExitRiskReport
+	if err := json.Unmarshal(exitRaw, &exitRep); err != nil {
+		t.Fatalf("decode ExitRiskReport: %v", err)
+	}
+	if exitRep.Error != "" || len(exitRep.ExitSlots) != 2 {
+		t.Fatalf("expected 2 exit slots without error, got err=%q slots=%+v", exitRep.Error, exitRep.ExitSlots)
+	}
+	if exitRep.AISlotKey != "ai" || exitRep.ExitIP.IP != "73.88.12.34" || !exitRep.ManualSelectSafe {
+		t.Fatalf("expected AI slot US IP 73.88.12.34 & ManualSelectSafe=true, got %+v", exitRep)
+	}
+	if exitRep.AI.ChatGPT.Outbound != "美国诊断节点 01" || !strings.Contains(exitRep.AI.ChatGPT.RouteRule, "chatgpt.com") {
+		t.Fatalf("expected live Mihomo route match for ChatGPT, got %+v", exitRep.AI.ChatGPT)
+	}
+
+	// 3. diag_check_streaming (active mode -> live Mihomo route match for Netflix)
+	streamRaw := mustDispatch(t, app, "diag_check_streaming", map[string]any{
+		"runId":      "bridge-stream-1",
+		"targetKind": "active",
+		"timeoutSec": 5,
+	})
+	var streamRep model.StreamingReport
+	if err := json.Unmarshal(streamRaw, &streamRep); err != nil {
+		t.Fatalf("decode StreamingReport: %v", err)
+	}
+	if streamRep.UnlockedCount != 6 || streamRep.Streaming.Netflix.Outbound != "香港诊断节点 01" {
+		t.Fatalf("unexpected StreamingReport: %+v", streamRep)
+	}
+
+	// 4. diag_check_sites (active mode -> 20 sites with live Mihomo rules + 20 progress events)
+	sitesRaw := mustDispatch(t, app, "diag_check_sites", map[string]any{
+		"runId":      "bridge-sites-1",
+		"targetKind": "active",
+		"timeoutSec": 5,
+	})
+	var sitesRep model.SiteConnectivityReport
+	if err := json.Unmarshal(sitesRaw, &sitesRep); err != nil {
+		t.Fatalf("decode SiteConnectivityReport: %v", err)
+	}
+	if sitesRep.TotalCount != 20 || sitesRep.ReachableCount != 20 || !sitesRep.ProxyRunning || sitesRep.ProxyMode != "rule" {
+		t.Fatalf("unexpected SiteConnectivityReport summary: %+v", sitesRep)
+	}
+	for _, it := range sitesRep.Items {
+		switch it.ID {
+		case "baidu":
+			if it.Route.Action != "direct" || it.RouteHealth != "normal" {
+				t.Fatalf("expected baidu DIRECT normal, got %+v", it)
+			}
+		case "chatgpt":
+			if it.Route.TargetGroup != "AI 专用" || it.Route.Outbound != "美国诊断节点 01" {
+				t.Fatalf("expected chatgpt routed to AI 专用 -> 美国诊断节点 01, got %+v", it)
+			}
+		case "netflix":
+			if it.Route.TargetGroup != "流媒体解锁" || it.Route.Outbound != "香港诊断节点 01" {
+				t.Fatalf("expected netflix routed to 流媒体解锁 -> 香港诊断节点 01, got %+v", it)
+			}
+		}
+	}
+
+	// 5. diag_check_custom_site (direct mode)
+	customRaw := mustDispatch(t, app, "diag_check_custom_site", map[string]any{
+		"input":      "https://custom.example.org/custom-test",
+		"targetKind": "direct",
+		"timeoutSec": 5,
+	})
+	var customItem model.SiteRouteItem
+	if err := json.Unmarshal(customRaw, &customItem); err != nil {
+		t.Fatalf("decode SiteRouteItem: %v", err)
+	}
+	if !customItem.Reachable || customItem.StatusCode != 200 || customItem.Category != "custom" {
+		t.Fatalf("unexpected custom site result: %+v", customItem)
+	}
+
+	// Verify diagnostics:progress events were emitted across stages including all 20 sites.
+	evMu.Lock()
+	siteEvCount := 0
+	exitEvCount := 0
+	aiEvCount := 0
+	streamEvCount := 0
+	for _, ev := range progressEvents {
+		switch ev.Stage {
+		case "site":
+			siteEvCount++
+		case "exit_ip":
+			exitEvCount++
+		case "ai":
+			aiEvCount++
+		case "streaming":
+			streamEvCount++
+		}
+	}
+	evMu.Unlock()
+	if siteEvCount != 20 || exitEvCount != 2 || aiEvCount != 1 || streamEvCount != 1 {
+		t.Fatalf("unexpected diagnostics:progress counts: site=%d exit_ip=%d ai=%d streaming=%d", siteEvCount, exitEvCount, aiEvCount, streamEvCount)
+	}
+
+	// Verify offline MMDB lookup safely returns "" when Country.mmdb is absent (never triggers log.Fatalln).
+	emptyApp := NewApp()
+	emptyDir := t.TempDir()
+	mustDispatch(t, emptyApp, "init", map[string]any{
+		"dataDir": emptyDir,
+	})
+	if cc := emptyApp.manager.LookupCountryCodeOffline("8.8.8.8"); cc != "" {
+		t.Fatalf("expected empty country code when Country.mmdb absent, got %q", cc)
 	}
 }

@@ -6,7 +6,7 @@
 
 ## 1. 项目全景
 
-**MihomoTurbo.Phone** 参考桌面端项目 MihomoTurbo Pro 的精简模式与完整 8 协议 VPN 引擎，打造轻便小巧、界面克制精致的 Android 原生代理与 VPN 客户端。项目彻底移除桌面版专家模式（主动两阶段测速矩阵、跨国链式优化器、离线路由拓扑地图、VPS SSH 纳管、自定义壁纸上传与外部皮肤插件），聚焦移动端高频场景：**代理接管、手动节点切换、订阅管理扫码、完整 8 协议 VPN 中心，以及轻量零依赖的内置 4 套双主题光学皮肤与材质调节**。
+**MihomoTurbo.Phone** 参考桌面端项目 MihomoTurbo Pro 的精简模式与完整 8 协议 VPN 引擎，打造轻便小巧、界面克制精致的 Android 原生代理与 VPN 客户端。项目彻底移除桌面版专家模式（主动两阶段测速矩阵、跨国链式优化器、离线路由拓扑地图、VPS SSH 纳管、自定义壁纸上传与外部皮肤插件），聚焦移动端高频场景：**代理接管、手动节点切换、订阅管理扫码、完整 8 协议 VPN 中心、出口 IP 风险检测与 AI / 流媒体解锁及网站分流诊断，以及轻量零依赖的内置 4 套双主题光学皮肤与材质调节**。
 
 ### 技术栈基线
 
@@ -35,7 +35,7 @@
     - 浅色模式：`RootBg #FBFBFD`、`CardBg #FFFFFF`、`InsetBg #F4F4F6`、`Border rgba(24,24,27,0.09)`、`TextPrimary #18181B`、`Accent #2563EB`、`Emerald #059669`、`Amber #D97706`、`Rose #E11D48`、`Violet #7C3AED`。
     - 深色模式：`RootBg #09090B`、`CardBg #111114`、`InsetBg #18181C`、`Border rgba(255,255,255,0.08)`、`TextPrimary #F4F4F5`、`Accent #60A5FA`、`Emerald #34D399`、`Amber #FBBF24`、`Rose #FB7185`、`Violet #A78BFA`。
   - 其他内置双主题光学皮肤（`极光琉璃`、`琥珀暖雾`、`翡翠深海`）与材质调节（液态玻璃 / 云母 / 纯色、护眼遮罩、卡片通透度与圆角）采用原生 Compose Canvas 零依赖绘制，同样严格共享 1dp 细线、高对比度文字与零表情符号规范，不包含壁纸上传或外部皮肤插件。
-- **首屏精简布局与极简导航**：全部 4 个主页面顶栏保持极简（仅状态圆点、`MihomoTurbo` 标题、右侧 VPN 状态徽章与主题切换按钮，不展示「精简」等页面标签）；设置页顶部采用 4 功能选项卡（`代理` / `内核` / `外观` / `系统`），其中「代理模式（规则 / 全局 / 直连）」与「接管与分享（虚拟网卡 TUN、分应用代理、允许局域网共享）」统一归集于「代理」选项卡；首屏「代理」页聚焦节点切换，采用横向策略组胶囊 + 搜索（含 Suggest 提示）/4 项下拉排序（含按国家地区分组一键折叠与展开）/测速工具栏 + 双列小卡片节点网格 + 右下角悬浮启停按钮 + 实时速率与真实 Go 内核内存一键释存条；底栏固定为 4 标签：`代理` / `VPN` / `订阅` / `设置`（图标居中并融合右上角微角标）。
+- **首屏精简布局与极简导航**：全部 5 个主页面顶栏保持极简（仅状态圆点、`MihomoTurbo` 标题、右侧代理模式徽章、VPN 状态徽章与主题切换按钮，不展示「精简」等页面标签）；设置页顶部采用 4 功能选项卡（`代理` / `内核` / `外观` / `系统`），其中「代理模式（规则 / 全局 / 直连）」与「接管与分享（虚拟网卡 TUN、分应用代理、允许局域网共享）」统一归集于「代理」选项卡；首屏「代理」页聚焦节点切换，采用横向策略组胶囊 + 搜索（含 Suggest 提示）/4 项下拉排序（含按国家地区分组一键折叠与展开）/测速工具栏 + 双列小卡片节点网格 + 右下角悬浮启停按钮 + 实时速率与真实 Go 内核内存一键释存条；独立一级「诊断」页采用顶部双子选项卡（`出口与风险` / `网站分流`），提供出口 IP 纯净度与多分组槽位画像、5 大 AI / 6 大流媒体解锁与 20 站分流矩阵实时诊断；底栏固定为 5 标签：`代理` / `VPN` / `订阅` / `诊断` / `设置`（图标居中并融合右上角微角标）。
 - **双主题视觉验收红线**：涉及 UI 或样式变更时，必须在 Android 模拟器或真机上完成**浅色与深色双主题**实机截图检查，确保零文字重叠、零横向溢出、零状态栏/导航栏遮挡。
 
 ### 不变量 2：单进程内嵌 JNI 与 Android 15/16 16KB 内存页对齐
@@ -74,17 +74,18 @@
 
 | 路径 | 职责与边界 |
 | --- | --- |
-| `core/model/` | 代理、订阅、移动端配置（`MobileConfig`）、遥测与 8 协议 VPN 共享领域模型 |
+| `core/model/` | 代理、订阅、移动端配置（`MobileConfig`）、遥测、8 协议 VPN 与出口/分流诊断（`diagnostics_types.go`）共享领域模型 |
 | `core/store/` | 线程安全原子 JSON 持久化（`config.json`、`subscriptions.json`、`sub_templates.json`、`real_speeds.json`） |
 | `core/subscription/` | 多格式订阅抓取与解析（YAML / Base64 / 多协议 URI / `proxy-providers`）、指纹去重、模板提取与中文地区识别 |
 | `core/vpn/` | 8 协议出站构建与校验、`.conf`/`.ovpn`/YAML 导入、日志状态追踪、TCP/HTTP 探活与 AES-256-GCM 密库 |
-| `core/proxycore/` | Android 适配版 Mihomo 生命周期、TUN FD 与 `protectSocket` 挂钩、双策略编译、被动实测网速、低内存控制与 GeoIP 更新 |
+| `core/proxycore/` | Android 适配版 Mihomo 生命周期、TUN FD 与 `protectSocket` 挂钩、双策略编译、规则实时匹配、被动实测网速、低内存控制与 GeoIP 更新 |
+| `core/diagnostics/` | 出口 IP 纯净度与多源风险画像、5 大 AI 与 6 大流媒体解锁、20 站高频分流矩阵及自定义域名探测引擎 |
 | `core/bridge/` | 纯 Go（无 CGO）应用服务外观与 JSON-RPC 统一路由器，支持在 Windows 本机直接运行全量单元测试 |
 | `core/cmd/androidlib/` | `//go:build android && cgo` 的 `package main` JNI 入口（导出 `CoreBridge` 原生符号，编译为 `libmihomocore.so`） |
 | `android/app/src/main/java/com/mihomoturbo/phone/core/` | `CoreBridge.kt`、`VaultKeyManager.kt`、`CoreModels.kt` |
 | `android/app/src/main/java/com/mihomoturbo/phone/service/` | `MihomoVpnService.kt`、`MihomoTileService.kt` |
 | `android/app/src/main/java/com/mihomoturbo/phone/data/` | `AppStateHolder.kt`（应用级 `StateFlow` 单一状态源） |
-| `android/app/src/main/java/com/mihomoturbo/phone/ui/` | `theme/`、`icons/`、`proxy/`、`vpn/`、`subscriptions/`、`settings/` Compose 界面层 |
+| `android/app/src/main/java/com/mihomoturbo/phone/ui/` | `theme/`、`icons/`、`proxy/`、`vpn/`、`subscriptions/`、`diagnostics/`、`settings/` Compose 界面层 |
 | `android/app/src/main/assets/geo/` | 内置轻量 CN+Private `Country.mmdb`（首次启动同步至 Mihomo HomeDir） |
 | `scripts/` | 统一构建脚本 `build-core.ps1`（交叉编译 JNI 核心）与 `build-apk.ps1`（全链路测试与打包） |
 

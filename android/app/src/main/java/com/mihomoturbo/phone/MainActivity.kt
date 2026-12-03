@@ -73,6 +73,7 @@ import com.mihomoturbo.phone.ui.components.SemanticTone
 import com.mihomoturbo.phone.ui.components.formatBytes
 import com.mihomoturbo.phone.ui.components.formatMemoryBytes
 import com.mihomoturbo.phone.ui.components.formatSpeedBps
+import com.mihomoturbo.phone.ui.diagnostics.DiagnosticsScreen
 import com.mihomoturbo.phone.ui.icons.MihomoIcons
 import com.mihomoturbo.phone.ui.proxy.ProxyScreen
 import com.mihomoturbo.phone.ui.settings.SettingsScreen
@@ -85,7 +86,7 @@ import kotlinx.coroutines.delay
 
 /**
  * MihomoTurbo 手机版单 Activity 主入口。
- * 采用 Edge-to-Edge 沉浸布局、共享简洁顶栏、4 标签极简底栏与底部实时遥测条。
+ * 采用 Edge-to-Edge 沉浸布局、共享简洁顶栏、5 标签极简底栏与底部实时遥测条。
  */
 class MainActivity : ComponentActivity() {
 
@@ -167,6 +168,7 @@ private enum class MainTab(
     PROXY("代理", MihomoIcons.Globe),
     VPN("VPN", MihomoIcons.Shield),
     SUBSCRIPTIONS("订阅", MihomoIcons.Layers),
+    DIAGNOSTICS("诊断", MihomoIcons.Radar),
     SETTINGS("设置", MihomoIcons.Settings),
 }
 
@@ -269,6 +271,14 @@ private fun MihomoMainShell(
                         )
                     }
 
+                    MainTab.DIAGNOSTICS -> {
+                        DiagnosticsScreen(
+                            uiState = uiState,
+                            stateHolder = stateHolder,
+                            onOpenProxyTab = { selectedTabName = MainTab.PROXY.name },
+                        )
+                    }
+
                     MainTab.SETTINGS -> {
                         SettingsScreen(
                             uiState = uiState,
@@ -319,13 +329,17 @@ private fun MihomoMainShell(
                 )
             }
 
-            // 4. 极简 4 标签底部导航栏
+            // 4. 极简 5 标签底部导航栏（代理 / VPN / 订阅 / 诊断 / 设置）
+            val diagHighRisk = uiState.diagnostics.exitRiskReport?.verdict.equals("high_risk", ignoreCase = true)
+            val diagHasWarn = (uiState.diagnostics.siteReport?.warnCount ?: 0) > 0
             MihomoBottomNavBar(
                 selectedTab = selectedTab,
                 enabledVpnCount = enabledVpnCount,
                 vpnAuthNeeded = vpnAuthNeeded,
                 vpnHasError = vpnHasError,
                 subscriptionCount = uiState.subscriptions.size,
+                diagHighRisk = diagHighRisk,
+                diagHasWarn = diagHasWarn,
                 onSelectTab = { tab -> selectedTabName = tab.name },
             )
         }
@@ -623,6 +637,8 @@ private fun MihomoBottomNavBar(
     vpnAuthNeeded: Boolean,
     vpnHasError: Boolean,
     subscriptionCount: Int,
+    diagHighRisk: Boolean,
+    diagHasWarn: Boolean,
     onSelectTab: (MainTab) -> Unit,
 ) {
     val colors = MihomoTheme.colors
@@ -638,9 +654,9 @@ private fun MihomoBottomNavBar(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .height(56.dp)
-                .padding(horizontal = 8.dp),
+                .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             MainTab.entries.forEach { tab ->
                 val selected = tab == selectedTab
@@ -655,10 +671,16 @@ private fun MihomoBottomNavBar(
                         vpnHasError -> SemanticTone.Rose
                         else -> SemanticTone.Violet
                     }
+                    MainTab.DIAGNOSTICS -> when {
+                        diagHighRisk -> SemanticTone.Rose
+                        diagHasWarn -> SemanticTone.Amber
+                        else -> SemanticTone.Neutral
+                    }
                     MainTab.SUBSCRIPTIONS -> SemanticTone.Neutral
                     else -> SemanticTone.Neutral
                 }
-                val showAlertDot = tab == MainTab.VPN && (vpnAuthNeeded || vpnHasError)
+                val showAlertDot = (tab == MainTab.VPN && (vpnAuthNeeded || vpnHasError)) ||
+                    (tab == MainTab.DIAGNOSTICS && (diagHighRisk || diagHasWarn))
 
                 BottomNavItem(
                     tab = tab,
@@ -735,11 +757,11 @@ private fun BottomNavItem(
     ) {
         Box(
             modifier = Modifier
-                .width(50.dp)
+                .width(44.dp)
                 .height(26.dp),
             contentAlignment = Alignment.Center,
         ) {
-            // 选中态底胶囊：固定居中尺寸，不随角标偏移
+            // 选中态底胶囊：5 标签窄屏下收窄至 44dp，居中稳固且不随角标偏移
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -755,19 +777,19 @@ private fun BottomNavItem(
                 modifier = Modifier.size(18.dp),
             )
 
-            // 锚定于居中图标右上角向右自然伸展的微角标，避免窄盒夹紧与裁切
+            // 锚定于居中图标右上角向右自然伸展的微角标，避免窄屏 360dp 夹紧与裁切
             if (badgeText != null) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .offset(x = 28.dp, y = (-2).dp)
+                        .offset(x = 26.dp, y = (-2).dp)
                         .wrapContentSize(align = Alignment.TopStart, unbounded = true)
                         .defaultMinSize(minWidth = 14.dp, minHeight = 14.dp)
                         .clip(CircleShape)
                         .background(badgeBg, CircleShape)
                         .border(1.5.dp, barBase, CircleShape)
                         .padding(
-                            horizontal = if (badgeText.length > 1) 4.dp else 1.5.dp,
+                            horizontal = if (badgeText.length > 1) 3.5.dp else 1.5.dp,
                             vertical = 1.dp,
                         ),
                     contentAlignment = Alignment.Center,
@@ -789,7 +811,7 @@ private fun BottomNavItem(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .offset(x = 30.dp, y = 1.dp)
+                        .offset(x = 27.dp, y = 1.dp)
                         .size(8.dp)
                         .clip(CircleShape)
                         .background(dotColor, CircleShape)
@@ -807,6 +829,8 @@ private fun BottomNavItem(
             lineHeight = 13.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

@@ -1,10 +1,17 @@
 package com.mihomoturbo.phone.data
 
 import android.content.Intent
+import com.mihomoturbo.phone.core.AIUnlock
 import com.mihomoturbo.phone.core.ClearLogsResult
 import com.mihomoturbo.phone.core.CoreEvent
 import com.mihomoturbo.phone.core.CoreGateway
 import com.mihomoturbo.phone.core.CoreJson
+import com.mihomoturbo.phone.core.CustomSiteTestRequest
+import com.mihomoturbo.phone.core.DiagnosticsProgressEvent
+import com.mihomoturbo.phone.core.DiagnosticsRequest
+import com.mihomoturbo.phone.core.DiagnosticsTargetOption
+import com.mihomoturbo.phone.core.ExitIPInfo
+import com.mihomoturbo.phone.core.ExitRiskReport
 import com.mihomoturbo.phone.core.GeoDBStatus
 import com.mihomoturbo.phone.core.IdRequest
 import com.mihomoturbo.phone.core.InitResult
@@ -23,16 +30,22 @@ import com.mihomoturbo.phone.core.ProxyRuntimeStatus
 import com.mihomoturbo.phone.core.ProxyTrafficSample
 import com.mihomoturbo.phone.core.RealSpeedRecord
 import com.mihomoturbo.phone.core.ResetRealSpeedsResult
+import com.mihomoturbo.phone.core.RouteMatchInfo
 import com.mihomoturbo.phone.core.RpcEnvelope
 import com.mihomoturbo.phone.core.RpcMethods
 import com.mihomoturbo.phone.core.SelectProxyRequest
 import com.mihomoturbo.phone.core.SetModeRequest
+import com.mihomoturbo.phone.core.SiteConnectivityReport
+import com.mihomoturbo.phone.core.SiteRouteItem
+import com.mihomoturbo.phone.core.StreamingReport
+import com.mihomoturbo.phone.core.StreamingUnlock
 import com.mihomoturbo.phone.core.SubscriptionListResult
 import com.mihomoturbo.phone.core.SubscriptionSource
 import com.mihomoturbo.phone.core.SyncVPNPushedRoutesResult
 import com.mihomoturbo.phone.core.TestGroupDelayRequest
 import com.mihomoturbo.phone.core.TestNodeDelayRequest
 import com.mihomoturbo.phone.core.ToggleVPNRequest
+import com.mihomoturbo.phone.core.UnlockStatus
 import com.mihomoturbo.phone.core.VPNProbeResult
 import com.mihomoturbo.phone.core.VPNProfileDetail
 import com.mihomoturbo.phone.core.VPNProfileRecord
@@ -43,6 +56,7 @@ import com.mihomoturbo.phone.core.VPNRuntimeInfo
 import com.mihomoturbo.phone.core.VPNStaticRoute
 import com.mihomoturbo.phone.core.VPNStatusUpdate
 import com.mihomoturbo.phone.core.VaultKeyResult
+import kotlinx.coroutines.CompletableDeferred
 import com.mihomoturbo.phone.ui.theme.DEFAULT_SKIN_ID
 import com.mihomoturbo.phone.ui.theme.GLASS_PRESET_BALANCED
 import com.mihomoturbo.phone.ui.theme.GLASS_PRESET_CLEAR
@@ -541,6 +555,165 @@ class AppStateHolderTest {
         assertEquals(reloadBefore, controller.reloadCount)
     }
 
+    @Test
+    fun diagnostics_runsFullChecksStreamsProgressFiltersStaleRunIdAndAppliesNode() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val gateway = FakeCoreGateway()
+        val controller = FakeServiceController()
+        val holder = createHolder(gateway, controller, dispatcher)
+
+        holder.ensureInitialized()
+        advanceUntilIdle()
+
+        // 1. 初始化后自动加载诊断目标列表
+        assertEquals(2, holder.uiState.value.diagnostics.targetOptions.size)
+        assertEquals("node-hk-1", holder.uiState.value.diagnostics.selectedTargetId)
+
+        // 2. 一键全测并发拉起 3 个 RPC，并测试流式进度与 runId 防串台
+        val siteGate = CompletableDeferred<Unit>()
+        gateway.siteCheckGate = siteGate
+
+        holder.runFullDiagnostics()
+        runCurrent()
+
+        assertTrue(holder.uiState.value.diagnostics.runningSites)
+        val activeRunId = holder.uiState.value.diagnostics.activeSiteRunId
+        assertNotNull(activeRunId)
+        assertNotNull(holder.uiState.value.diagnostics.exitRiskReport)
+        assertNotNull(holder.uiState.value.diagnostics.streamingReport)
+        assertEquals(1, gateway.diagExitRiskCallCount)
+        assertEquals(1, gateway.diagStreamingCallCount)
+        assertEquals(1, gateway.diagSitesCallCount)
+
+        // 错误 runId 的迟到事件必须被忽略
+        gateway.emit(
+            CoreEvent.DiagnosticsProgress(
+                DiagnosticsProgressEvent(
+                    runId = "stale-run-999",
+                    stage = "site",
+                    completed = 1,
+                    total = 20,
+                    siteItem = SiteRouteItem(id = "stale", name = "陈旧站点", category = "domestic", host = "stale.test", reachable = true),
+                ),
+            ),
+        )
+        runCurrent()
+        assertTrue(holder.uiState.value.diagnostics.liveSiteItems.isEmpty())
+
+        // 匹配当前 activeRunId 的流式站点事件应实时点亮 liveSiteItems
+        gateway.emit(
+            CoreEvent.DiagnosticsProgress(
+                DiagnosticsProgressEvent(
+                    runId = activeRunId!!,
+                    stage = "site",
+                    completed = 1,
+                    total = 20,
+                    siteItem = SiteRouteItem(
+                        id = "baidu",
+                        name = "百度",
+                        category = "domestic",
+                        host = "www.baidu.com",
+                        reachable = true,
+                        statusCode = 200,
+                        latencyMs = 24.0,
+                        route = RouteMatchInfo(mode = "rule", action = "direct", outbound = "DIRECT"),
+                        routeHealth = "normal",
+                    ),
+                ),
+            ),
+        )
+        runCurrent()
+        assertEquals(1, holder.uiState.value.diagnostics.liveSiteItems.size)
+        assertEquals(1, holder.uiState.value.diagnostics.siteCompletedCount)
+        assertTrue(holder.uiState.value.diagnostics.liveSiteItems.containsKey("baidu"))
+
+        // 放行站点总报告后应替换为完整报告并清空 liveSiteItems
+        siteGate.complete(Unit)
+        advanceUntilIdle()
+
+        val afterFull = holder.uiState.value.diagnostics
+        assertFalse(afterFull.runningSites)
+        assertTrue(afterFull.liveSiteItems.isEmpty())
+        assertNotNull(afterFull.siteReport)
+        assertEquals(2, afterFull.siteReport!!.items.size)
+        assertEquals(1, afterFull.siteReport!!.warnCount)
+
+        // 3. 隐私打码开关
+        assertFalse(afterFull.maskIp)
+        holder.toggleDiagMaskIp()
+        assertTrue(holder.uiState.value.diagnostics.maskIp)
+
+        // 4. 自定义站点检测与清空
+        holder.runCustomSiteCheck("openai.com")
+        advanceUntilIdle()
+        assertEquals(1, holder.uiState.value.diagnostics.customSiteResults.size)
+        assertEquals("openai.com", holder.uiState.value.diagnostics.customSiteResults.first().host)
+        holder.clearCustomSiteResults()
+        assertTrue(holder.uiState.value.diagnostics.customSiteResults.isEmpty())
+
+        // 5. 指定节点模式切换与一键应用至手动 select 策略组
+        holder.setDiagTarget(kind = "node", targetId = "node-jp-2", targetName = "日本 02", targetType = "node")
+        assertEquals("node", holder.uiState.value.diagnostics.targetKind)
+        assertEquals("node-jp-2", holder.uiState.value.diagnostics.selectedTargetId)
+
+        holder.runExitRiskCheck()
+        advanceUntilIdle()
+        assertEquals("node", gateway.lastExitRiskReq?.targetKind)
+        assertEquals("node-jp-2", gateway.lastExitRiskReq?.targetId)
+
+        holder.applyDiagnosedNode("节点选择", "日本 02")
+        advanceUntilIdle()
+        val mainGroup = holder.uiState.value.groups.first { it.name == "节点选择" }
+        assertEquals("日本 02", mainGroup.now)
+        assertEquals("已将「节点选择」切换为「日本 02」", holder.uiState.value.toastEvent?.message)
+    }
+
+    @Test
+    fun retestSingleSite_preservesDirectAndNodeNotesAndEvaluatesActiveMode() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val gateway = FakeCoreGateway()
+        val controller = FakeServiceController()
+        val holder = createHolder(gateway, controller, dispatcher)
+
+        holder.ensureInitialized()
+        holder.startCoreFromService(tunFd = 15)
+        advanceUntilIdle()
+
+        holder.runSiteMatrixCheck()
+        advanceUntilIdle()
+
+        // 1. direct 模式下单站复测保留 Go 返回的 info / 本机物理直连，不被 evaluatePresetRouteHealth 覆盖
+        holder.setDiagTarget(kind = "direct")
+        val baiduItem = holder.uiState.value.diagnostics.siteReport!!.items.first { it.id == "baidu" }
+        holder.retestSingleSite(baiduItem)
+        advanceUntilIdle()
+
+        val afterDirectRetest = holder.uiState.value.diagnostics.siteReport!!.items.first { it.id == "baidu" }
+        assertEquals("info", afterDirectRetest.routeHealth)
+        assertEquals("本机物理直连", afterDirectRetest.routeNote)
+
+        // 2. node 模式下单站复测保留 Go 返回的 info / 指定节点隔离通道
+        holder.setDiagTarget(kind = "node", targetId = "node-jp-2", targetName = "日本 02", targetType = "node")
+        val googleItem = holder.uiState.value.diagnostics.siteReport!!.items.first { it.id == "google" }
+        holder.retestSingleSite(googleItem)
+        advanceUntilIdle()
+
+        val afterNodeRetest = holder.uiState.value.diagnostics.siteReport!!.items.first { it.id == "google" }
+        assertEquals("info", afterNodeRetest.routeHealth)
+        assertEquals("指定节点隔离通道", afterNodeRetest.routeNote)
+
+        // 3. active + 直连模式下海外预置站点复测标记 warn / 当前处于直连模式
+        holder.setDiagTarget(kind = "active")
+        gateway.customSiteModeOverride = "direct"
+        gateway.customSiteActionOverride = "direct"
+        holder.retestSingleSite(googleItem)
+        advanceUntilIdle()
+
+        val afterActiveDirectRetest = holder.uiState.value.diagnostics.siteReport!!.items.first { it.id == "google" }
+        assertEquals("warn", afterActiveDirectRetest.routeHealth)
+        assertEquals("当前处于直连模式", afterActiveDirectRetest.routeNote)
+    }
+
     private fun createHolder(
         gateway: FakeCoreGateway,
         controller: FakeServiceController,
@@ -599,6 +772,13 @@ class AppStateHolderTest {
         var listVpnsCallCount: Int = 0
         var saveConfigCallCount: Int = 0
         var getStatusCallCount: Int = 0
+        var diagExitRiskCallCount: Int = 0
+        var diagStreamingCallCount: Int = 0
+        var diagSitesCallCount: Int = 0
+        var lastExitRiskReq: DiagnosticsRequest? = null
+        var siteCheckGate: CompletableDeferred<Unit>? = null
+        var customSiteModeOverride: String = "rule"
+        var customSiteActionOverride: String = "proxy"
         var lastPromoteIncludeDns: Boolean? = null
         var config: MobileConfig = MobileConfig()
         var status: ProxyRuntimeStatus = ProxyRuntimeStatus(
@@ -853,6 +1033,179 @@ class AppStateHolderTest {
                                 profile = VPNProfileRecord(id = req.id, name = "家庭 Tailscale", routing = nextRouting),
                             ),
                             message = "已固化 1 条静态路由与 1 个内网 DNS",
+                        ),
+                    )
+                }
+                RpcMethods.DIAG_LIST_TARGETS -> ok(
+                    ListSerializer(DiagnosticsTargetOption.serializer()),
+                    listOf(
+                        DiagnosticsTargetOption(
+                            id = "node-hk-1",
+                            name = "香港 01",
+                            displayName = "香港 01",
+                            kind = "node",
+                            protocol = "HY2",
+                            countryCode = "HK",
+                            countryName = "香港",
+                            activeInRuntime = true,
+                        ),
+                        DiagnosticsTargetOption(
+                            id = "node-jp-2",
+                            name = "日本 02",
+                            displayName = "日本 02",
+                            kind = "node",
+                            protocol = "VLESS",
+                            countryCode = "JP",
+                            countryName = "日本",
+                            activeInRuntime = false,
+                        ),
+                    ),
+                )
+                RpcMethods.DIAG_CHECK_EXIT_RISK -> {
+                    diagExitRiskCallCount++
+                    val req = CoreJson.decodeFromString(DiagnosticsRequest.serializer(), payloadJson)
+                    lastExitRiskReq = req
+                    ok(
+                        ExitRiskReport.serializer(),
+                        ExitRiskReport(
+                            generatedAt = "2026-12-02T16:00:00Z",
+                            durationMs = 680L,
+                            targetKind = req.targetKind,
+                            targetId = req.targetId,
+                            targetName = req.targetName.ifBlank { "当前出口" },
+                            viaProxy = req.targetKind != "direct",
+                            exitIp = ExitIPInfo(
+                                ip = "203.0.113.20",
+                                countryCode = "JP",
+                                countryNameZh = "日本",
+                                city = "东京",
+                                asn = 2516L,
+                                isp = "KDDI",
+                                ipType = "Residential",
+                                isResidential = true,
+                                purityScore = 92.0,
+                                riskLevel = "low",
+                            ),
+                            ai = AIUnlock(
+                                chatgpt = UnlockStatus(status = "unlocked", region = "JP", regionZh = "日本", latencyMs = 120.0),
+                                claude = UnlockStatus(status = "unlocked", region = "JP", regionZh = "日本", latencyMs = 135.0),
+                                gemini = UnlockStatus(status = "unlocked", region = "JP", regionZh = "日本", latencyMs = 95.0),
+                                perplexity = UnlockStatus(status = "unlocked", region = "JP", regionZh = "日本", latencyMs = 110.0),
+                                copilot = UnlockStatus(status = "unlocked", region = "JP", regionZh = "日本", latencyMs = 105.0),
+                            ),
+                            purityScore = 92.0,
+                            riskLevel = "low",
+                            verdict = "safe",
+                            verdictTitle = "纯净出口",
+                            manualSelectSafe = true,
+                            aiUnlockedCount = 5,
+                            aiTotalCount = 5,
+                        ),
+                    )
+                }
+                RpcMethods.DIAG_CHECK_STREAMING -> {
+                    diagStreamingCallCount++
+                    val req = CoreJson.decodeFromString(DiagnosticsRequest.serializer(), payloadJson)
+                    ok(
+                        StreamingReport.serializer(),
+                        StreamingReport(
+                            generatedAt = "2026-12-02T16:00:01Z",
+                            durationMs = 820L,
+                            targetKind = req.targetKind,
+                            targetId = req.targetId,
+                            targetName = req.targetName.ifBlank { "当前出口" },
+                            viaProxy = req.targetKind != "direct",
+                            streaming = StreamingUnlock(
+                                netflix = UnlockStatus(status = "unlocked", region = "JP", regionZh = "日本", latencyMs = 150.0),
+                                disneyPlus = UnlockStatus(status = "unlocked", region = "JP", regionZh = "日本", latencyMs = 170.0),
+                                youtube = UnlockStatus(status = "unlocked", region = "JP", regionZh = "日本", latencyMs = 85.0),
+                                tiktok = UnlockStatus(status = "unlocked", region = "JP", regionZh = "日本", latencyMs = 130.0),
+                                spotify = UnlockStatus(status = "unlocked", region = "JP", regionZh = "日本", latencyMs = 110.0),
+                                bilibiliHkmotw = UnlockStatus(status = "unsupported", region = "JP", regionZh = "日本"),
+                            ),
+                            unlockedCount = 5,
+                            totalCount = 6,
+                        ),
+                    )
+                }
+                RpcMethods.DIAG_CHECK_SITES -> {
+                    diagSitesCallCount++
+                    val req = CoreJson.decodeFromString(DiagnosticsRequest.serializer(), payloadJson)
+                    siteCheckGate?.await()
+                    ok(
+                        SiteConnectivityReport.serializer(),
+                        SiteConnectivityReport(
+                            generatedAt = "2026-12-02T16:00:02Z",
+                            durationMs = 950L,
+                            targetKind = req.targetKind,
+                            targetId = req.targetId,
+                            targetName = req.targetName.ifBlank { "当前出口" },
+                            proxyRunning = true,
+                            proxyMode = "rule",
+                            totalCount = 2,
+                            reachableCount = 2,
+                            directCount = 1,
+                            proxyCount = 1,
+                            warnCount = 1,
+                            items = listOf(
+                                SiteRouteItem(
+                                    id = "baidu",
+                                    name = "百度",
+                                    category = "domestic",
+                                    host = "www.baidu.com",
+                                    url = "https://www.baidu.com",
+                                    expectedRoute = "direct",
+                                    reachable = true,
+                                    statusCode = 200,
+                                    latencyMs = 24.0,
+                                    route = RouteMatchInfo(mode = "rule", action = "direct", outbound = "DIRECT", ruleDisplay = "GEOIP,CN"),
+                                    routeHealth = "normal",
+                                ),
+                                SiteRouteItem(
+                                    id = "google",
+                                    name = "Google",
+                                    category = "overseas",
+                                    host = "www.google.com",
+                                    url = "https://www.google.com/generate_204",
+                                    expectedRoute = "proxy",
+                                    reachable = true,
+                                    statusCode = 204,
+                                    latencyMs = 88.0,
+                                    route = RouteMatchInfo(mode = "rule", action = "proxy", outbound = "香港 01", ruleDisplay = "MATCH"),
+                                    routeHealth = "warn",
+                                    routeNote = "示例提醒",
+                                ),
+                            ),
+                        ),
+                    )
+                }
+                RpcMethods.DIAG_CHECK_CUSTOM_SITE -> {
+                    val req = CoreJson.decodeFromString(CustomSiteTestRequest.serializer(), payloadJson)
+                    val (health, note) = when (req.targetKind) {
+                        "direct" -> "info" to "本机物理直连"
+                        "node" -> "info" to "指定节点隔离通道"
+                        else -> "info" to "规则匹配代理"
+                    }
+                    ok(
+                        SiteRouteItem.serializer(),
+                        SiteRouteItem(
+                            id = "custom-1",
+                            name = req.input,
+                            category = "custom",
+                            host = req.input,
+                            url = "https://${req.input}",
+                            expectedRoute = "any",
+                            reachable = true,
+                            statusCode = 200,
+                            latencyMs = 112.0,
+                            route = RouteMatchInfo(
+                                mode = if (req.targetKind == "active") customSiteModeOverride else req.targetKind,
+                                action = if (req.targetKind == "direct") "direct" else customSiteActionOverride,
+                                outbound = if (req.targetKind == "direct") "DIRECT" else "日本 02",
+                                ruleDisplay = "DOMAIN-SUFFIX,openai.com",
+                            ),
+                            routeHealth = health,
+                            routeNote = note,
                         ),
                     )
                 }

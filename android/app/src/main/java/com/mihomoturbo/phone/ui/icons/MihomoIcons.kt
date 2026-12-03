@@ -532,4 +532,29 @@ object MihomoIcons {
             "M 2.5 18.5 H 5.5",
         )
     }
+
+    val ShieldCheck: ImageVector by lazy {
+        strokeIcon(
+            "ShieldCheck",
+            "M 20 13 C 20 18 16.5 20.5 12.34 21.95 A 1 1 0 0 1 11.67 21.94 C 7.5 20.5 4 18 4 13 V 6 A 1 1 0 0 1 5 5 C 7 5 9.5 3.8 11.24 2.28 A 1.17 1.17 0 0 1 12.76 2.28 C 14.51 3.81 17 5 19 5 A 1 1 0 0 1 20 6 Z",
+            "M 9 12 L 11 14 L 15 10",
+        )
+    }
+
+    val ShieldAlert: ImageVector by lazy {
+        strokeIcon(
+            "ShieldAlert",
+            "M 20 13 C 20 18 16.5 20.5 12.34 21.95 A 1 1 0 0 1 11.67 21.94 C 7.5 20.5 4 18 4 13 V 6 A 1 1 0 0 1 5 5 C 7 5 9.5 3.8 11.24 2.28 A 1.17 1.17 0 0 1 12.76 2.28 C 14.51 3.81 17 5 19 5 A 1 1 0 0 1 20 6 Z",
+            "M 12 8 V 12",
+            "M 12 16 H 12.01",
+        )
+    }
+
+    val Tv: ImageVector by lazy {
+        strokeIcon(
+            "Tv",
+            roundedRectPath(2f, 7f, 20f, 15f, 2f),
+            "M 17 2 L 12 7 L 7 2",
+        )
+    }
 }

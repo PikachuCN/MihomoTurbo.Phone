@@ -70,7 +70,7 @@ inline fun <reified T> decodeRpcEnvelope(rawJson: String): Result<T> {
 }
 
 /**
- * 全部 44 个 Go JSON-RPC 方法名常量（与 core/bridge/app.go 一一对应）。
+ * 全部 49 个 Go JSON-RPC 方法名常量（与 core/bridge/app.go 一一对应）。
  */
 object RpcMethods {
     // 生命周期与代理控制（13）
@@ -112,7 +112,7 @@ object RpcMethods {
     const val SYNC_VPN_PUSHED_ROUTES = "sync_vpn_pushed_routes"
     const val PROMOTE_VPN_PUSHED_ROUTES = "promote_vpn_pushed_routes"
 
-    // 配置与诊断（11）
+    // 配置与运维（11）
     const val GET_CONFIG = "get_config"
     const val SAVE_CONFIG = "save_config"
     const val RESET_REAL_SPEEDS = "reset_real_speeds"
@@ -124,10 +124,17 @@ object RpcMethods {
     const val GET_GEO_STATUS = "get_geo_status"
     const val UPDATE_GEO_DB = "update_geo_db"
     const val IMPORT_GEO_DB = "import_geo_db"
+
+    // 出口风险、平台解锁与网站分流诊断（5）
+    const val DIAG_LIST_TARGETS = "diag_list_targets"
+    const val DIAG_CHECK_EXIT_RISK = "diag_check_exit_risk"
+    const val DIAG_CHECK_STREAMING = "diag_check_streaming"
+    const val DIAG_CHECK_SITES = "diag_check_sites"
+    const val DIAG_CHECK_CUSTOM_SITE = "diag_check_custom_site"
 }
 
 /**
- * 全部 5 个 Go 异步推送事件名常量（与 core/bridge/app.go 一一对应）。
+ * 全部 6 个 Go 异步推送事件名常量（与 core/bridge/app.go 一一对应）。
  */
 object CoreEventTypes {
     const val PROXY_STATUS = "proxy:status"
@@ -135,6 +142,7 @@ object CoreEventTypes {
     const val PROXY_LOGS = "proxy:logs"
     const val VPN_STATUS = "vpn:status"
     const val REAL_SPEED_PEAK = "real_speed:peak"
+    const val DIAGNOSTICS_PROGRESS = "diagnostics:progress"
 }
 
 /**
@@ -146,6 +154,7 @@ sealed interface CoreEvent {
     data class ProxyLogs(val batch: ProxyLogBatch) : CoreEvent
     data class VpnStatus(val update: VPNStatusUpdate) : CoreEvent
     data class RealSpeedPeak(val record: RealSpeedRecord) : CoreEvent
+    data class DiagnosticsProgress(val event: DiagnosticsProgressEvent) : CoreEvent
     data class Unknown(val eventType: String, val payloadJson: String) : CoreEvent
 }
 
@@ -169,6 +178,11 @@ fun parseCoreEvent(eventType: String, payloadJson: String): CoreEvent {
 
             CoreEventTypes.REAL_SPEED_PEAK ->
                 CoreEvent.RealSpeedPeak(CoreJson.decodeFromString(RealSpeedRecord.serializer(), payloadJson))
+
+            CoreEventTypes.DIAGNOSTICS_PROGRESS ->
+                CoreEvent.DiagnosticsProgress(
+                    CoreJson.decodeFromString(DiagnosticsProgressEvent.serializer(), payloadJson),
+                )
 
             else -> CoreEvent.Unknown(eventType, payloadJson)
         }
@@ -893,7 +907,7 @@ data class VPNStatusUpdate(
 )
 
 // =============================================================================
-// JSON-RPC 请求与响应模型（对齐 core/bridge/app.go 全部 44 个方法）
+// JSON-RPC 请求与响应模型（对齐 core/bridge/app.go 全部 49 个方法）
 // =============================================================================
 
 @Serializable
@@ -1124,4 +1138,224 @@ data class ClearLogsResult(
 @Serializable
 data class ImportGeoDBRequest(
     @SerialName("filePath") val filePath: String,
+)
+
+// =============================================================================
+// 出口 IP 风险检测、AI / 流媒体解锁与网站分流诊断模型（对齐 core/model/diagnostics_types.go）
+// =============================================================================
+
+@Serializable
+data class DiagnosticsRequest(
+    @SerialName("runId") val runId: String = "",
+    @SerialName("targetKind") val targetKind: String = "active",
+    @SerialName("targetId") val targetId: String = "",
+    @SerialName("targetName") val targetName: String = "",
+    @SerialName("targetType") val targetType: String = "node",
+    @SerialName("timeoutSec") val timeoutSec: Int = 10,
+)
+
+@Serializable
+data class CustomSiteTestRequest(
+    @SerialName("input") val input: String = "",
+    @SerialName("targetKind") val targetKind: String = "active",
+    @SerialName("targetId") val targetId: String = "",
+    @SerialName("targetName") val targetName: String = "",
+    @SerialName("targetType") val targetType: String = "node",
+    @SerialName("timeoutSec") val timeoutSec: Int = 8,
+)
+
+@Serializable
+data class DiagnosticsTargetOption(
+    @SerialName("id") val id: String = "",
+    @SerialName("name") val name: String = "",
+    @SerialName("displayName") val displayName: String = "",
+    @SerialName("kind") val kind: String = "node",
+    @SerialName("protocol") val protocol: String = "",
+    @SerialName("countryCode") val countryCode: String = "",
+    @SerialName("countryName") val countryName: String = "",
+    @SerialName("activeInRuntime") val activeInRuntime: Boolean = false,
+)
+
+@Serializable
+data class RouteMatchInfo(
+    @SerialName("mode") val mode: String = "",
+    @SerialName("ruleType") val ruleType: String = "",
+    @SerialName("rulePayload") val rulePayload: String = "",
+    @SerialName("ruleDisplay") val ruleDisplay: String = "",
+    @SerialName("targetGroup") val targetGroup: String = "",
+    @SerialName("outbound") val outbound: String = "",
+    @SerialName("chains") val chains: List<String> = emptyList(),
+    @SerialName("action") val action: String = "",
+)
+
+@Serializable
+data class ExitIPInfo(
+    @SerialName("ip") val ip: String = "",
+    @SerialName("cidr") val cidr: String = "",
+    @SerialName("countryCode") val countryCode: String = "",
+    @SerialName("countryName") val countryName: String = "",
+    @SerialName("countryNameZh") val countryNameZh: String = "",
+    @SerialName("region") val region: String = "",
+    @SerialName("city") val city: String = "",
+    @SerialName("asn") val asn: Long = 0L,
+    @SerialName("org") val org: String = "",
+    @SerialName("isp") val isp: String = "",
+    @SerialName("ipType") val ipType: String = "",
+    @SerialName("isNative") val isNative: Boolean = false,
+    @SerialName("isResidential") val isResidential: Boolean = false,
+    @SerialName("isDatacenter") val isDatacenter: Boolean = false,
+    @SerialName("isProxy") val isProxy: Boolean = false,
+    @SerialName("isVpn") val isVpn: Boolean = false,
+    @SerialName("isTor") val isTor: Boolean = false,
+    @SerialName("isAbuser") val isAbuser: Boolean = false,
+    @SerialName("isCrawler") val isCrawler: Boolean = false,
+    @SerialName("isMobile") val isMobile: Boolean = false,
+    @SerialName("isBroadcast") val isBroadcast: Boolean = false,
+    @SerialName("purityScore") val purityScore: Double = 0.0,
+    @SerialName("trustScore") val trustScore: Double = 0.0,
+    @SerialName("riskLevel") val riskLevel: String = "",
+    @SerialName("abuserScore") val abuserScore: String = "",
+    @SerialName("repThreat") val repThreat: Int = 0,
+    @SerialName("companyType") val companyType: String = "",
+    @SerialName("asnKind") val asnKind: String = "",
+    @SerialName("rpkiStatus") val rpkiStatus: String = "",
+    @SerialName("rdns") val rdns: String = "",
+    @SerialName("riskTags") val riskTags: List<String> = emptyList(),
+    @SerialName("provider") val provider: String = "",
+    @SerialName("error") val error: String = "",
+)
+
+@Serializable
+data class UnlockStatus(
+    @SerialName("status") val status: String = "",
+    @SerialName("region") val region: String = "",
+    @SerialName("regionZh") val regionZh: String = "",
+    @SerialName("note") val note: String = "",
+    @SerialName("latencyMs") val latencyMs: Double = 0.0,
+    @SerialName("routeRule") val routeRule: String = "",
+    @SerialName("outbound") val outbound: String = "",
+    @SerialName("viaProxy") val viaProxy: Boolean = false,
+)
+
+@Serializable
+data class AIUnlock(
+    @SerialName("chatgpt") val chatgpt: UnlockStatus = UnlockStatus(),
+    @SerialName("claude") val claude: UnlockStatus = UnlockStatus(),
+    @SerialName("gemini") val gemini: UnlockStatus = UnlockStatus(),
+    @SerialName("perplexity") val perplexity: UnlockStatus = UnlockStatus(),
+    @SerialName("copilot") val copilot: UnlockStatus = UnlockStatus(),
+)
+
+@Serializable
+data class StreamingUnlock(
+    @SerialName("netflix") val netflix: UnlockStatus = UnlockStatus(),
+    @SerialName("disneyPlus") val disneyPlus: UnlockStatus = UnlockStatus(),
+    @SerialName("youtube") val youtube: UnlockStatus = UnlockStatus(),
+    @SerialName("tiktok") val tiktok: UnlockStatus = UnlockStatus(),
+    @SerialName("spotify") val spotify: UnlockStatus = UnlockStatus(),
+    @SerialName("bilibiliHkmotw") val bilibiliHkmotw: UnlockStatus = UnlockStatus(),
+)
+
+@Serializable
+data class ExitIPProfileSlot(
+    @SerialName("slotKey") val slotKey: String = "",
+    @SerialName("roles") val roles: List<String> = emptyList(),
+    @SerialName("groupNames") val groupNames: List<String> = emptyList(),
+    @SerialName("proxyName") val proxyName: String = "",
+    @SerialName("viaProxy") val viaProxy: Boolean = false,
+    @SerialName("exitIp") val exitIp: ExitIPInfo = ExitIPInfo(),
+    @SerialName("purityScore") val purityScore: Double = 0.0,
+    @SerialName("riskLevel") val riskLevel: String = "",
+    @SerialName("verdict") val verdict: String = "",
+    @SerialName("verdictTitle") val verdictTitle: String = "",
+    @SerialName("riskTags") val riskTags: List<String> = emptyList(),
+    @SerialName("positiveTags") val positiveTags: List<String> = emptyList(),
+)
+
+@Serializable
+data class ExitRiskReport(
+    @SerialName("generatedAt") val generatedAt: String = "",
+    @SerialName("durationMs") val durationMs: Long = 0L,
+    @SerialName("targetKind") val targetKind: String = "",
+    @SerialName("targetId") val targetId: String = "",
+    @SerialName("targetName") val targetName: String = "",
+    @SerialName("viaProxy") val viaProxy: Boolean = false,
+    @SerialName("primarySlotKey") val primarySlotKey: String = "",
+    @SerialName("aiSlotKey") val aiSlotKey: String = "",
+    @SerialName("exitSlots") val exitSlots: List<ExitIPProfileSlot> = emptyList(),
+    @SerialName("exitIp") val exitIp: ExitIPInfo = ExitIPInfo(),
+    @SerialName("ai") val ai: AIUnlock = AIUnlock(),
+    @SerialName("purityScore") val purityScore: Double = 0.0,
+    @SerialName("riskLevel") val riskLevel: String = "",
+    @SerialName("verdict") val verdict: String = "",
+    @SerialName("verdictTitle") val verdictTitle: String = "",
+    @SerialName("verdictSummary") val verdictSummary: String = "",
+    @SerialName("riskTags") val riskTags: List<String> = emptyList(),
+    @SerialName("positiveTags") val positiveTags: List<String> = emptyList(),
+    @SerialName("manualSelectSafe") val manualSelectSafe: Boolean = true,
+    @SerialName("aiRoutingEnabled") val aiRoutingEnabled: Boolean = false,
+    @SerialName("streamingRoutingEnabled") val streamingRoutingEnabled: Boolean = false,
+    @SerialName("aiUnlockedCount") val aiUnlockedCount: Int = 0,
+    @SerialName("aiTotalCount") val aiTotalCount: Int = 5,
+    @SerialName("suggestions") val suggestions: List<String> = emptyList(),
+    @SerialName("error") val error: String = "",
+)
+
+@Serializable
+data class StreamingReport(
+    @SerialName("generatedAt") val generatedAt: String = "",
+    @SerialName("durationMs") val durationMs: Long = 0L,
+    @SerialName("targetKind") val targetKind: String = "",
+    @SerialName("targetId") val targetId: String = "",
+    @SerialName("targetName") val targetName: String = "",
+    @SerialName("viaProxy") val viaProxy: Boolean = false,
+    @SerialName("streaming") val streaming: StreamingUnlock = StreamingUnlock(),
+    @SerialName("unlockedCount") val unlockedCount: Int = 0,
+    @SerialName("totalCount") val totalCount: Int = 6,
+    @SerialName("error") val error: String = "",
+)
+
+@Serializable
+data class SiteRouteItem(
+    @SerialName("id") val id: String = "",
+    @SerialName("name") val name: String = "",
+    @SerialName("category") val category: String = "",
+    @SerialName("host") val host: String = "",
+    @SerialName("url") val url: String = "",
+    @SerialName("expectedRoute") val expectedRoute: String = "",
+    @SerialName("reachable") val reachable: Boolean = false,
+    @SerialName("statusCode") val statusCode: Int = 0,
+    @SerialName("latencyMs") val latencyMs: Double = 0.0,
+    @SerialName("route") val route: RouteMatchInfo = RouteMatchInfo(),
+    @SerialName("routeHealth") val routeHealth: String = "",
+    @SerialName("routeNote") val routeNote: String = "",
+    @SerialName("error") val error: String = "",
+)
+
+@Serializable
+data class SiteConnectivityReport(
+    @SerialName("generatedAt") val generatedAt: String = "",
+    @SerialName("durationMs") val durationMs: Long = 0L,
+    @SerialName("targetKind") val targetKind: String = "",
+    @SerialName("targetId") val targetId: String = "",
+    @SerialName("targetName") val targetName: String = "",
+    @SerialName("proxyRunning") val proxyRunning: Boolean = false,
+    @SerialName("proxyMode") val proxyMode: String = "",
+    @SerialName("totalCount") val totalCount: Int = 0,
+    @SerialName("reachableCount") val reachableCount: Int = 0,
+    @SerialName("directCount") val directCount: Int = 0,
+    @SerialName("proxyCount") val proxyCount: Int = 0,
+    @SerialName("warnCount") val warnCount: Int = 0,
+    @SerialName("items") val items: List<SiteRouteItem> = emptyList(),
+    @SerialName("error") val error: String = "",
+)
+
+@Serializable
+data class DiagnosticsProgressEvent(
+    @SerialName("runId") val runId: String = "",
+    @SerialName("stage") val stage: String = "",
+    @SerialName("completed") val completed: Int = 0,
+    @SerialName("total") val total: Int = 0,
+    @SerialName("siteItem") val siteItem: SiteRouteItem? = null,
+    @SerialName("message") val message: String = "",
 )

@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/component/proxydialer"
+	"github.com/metacubex/mihomo/constant"
 
+	"mihomoturbo-phone/core/diagnostics"
 	"mihomoturbo-phone/core/model"
 	"mihomoturbo-phone/core/proxycore"
 	"mihomoturbo-phone/core/store"
@@ -37,6 +39,8 @@ const (
 	EventVPNStatus = "vpn:status"
 	// EventRealSpeedPeak is emitted whenever a node sets a new passive 2s sustained speed high-water mark.
 	EventRealSpeedPeak = "real_speed:peak"
+	// EventDiagnosticsProgress is emitted asynchronously while diagnostics probes execute.
+	EventDiagnosticsProgress = "diagnostics:progress"
 )
 
 // InitResult summarizes core initialization state returned by Init / RPC "init".
@@ -101,6 +105,7 @@ type App struct {
 	vpnTracker *vpn.StatusTracker
 	manager    *proxycore.Manager
 	geo        *proxycore.GeoUpdater
+	diag       *diagnostics.Runner
 
 	cbMu      sync.RWMutex
 	emitFn    func(eventType, payloadJSON string)
@@ -191,6 +196,16 @@ func (a *App) SetGeoMirrors(mirrors []string) {
 	a.mu.RUnlock()
 	if g != nil {
 		g.SetMirrors(mirrors)
+	}
+}
+
+// SetDiagnosticsEndpoints overrides exit IP, unlock, and site probe endpoints (for tests).
+func (a *App) SetDiagnosticsEndpoints(ep diagnostics.ProbeEndpoints) {
+	a.mu.RLock()
+	d := a.diag
+	a.mu.RUnlock()
+	if d != nil {
+		d.SetEndpoints(ep)
 	}
 }
 
@@ -310,6 +325,7 @@ func (a *App) Init(dataDir, bundledGeoPath string, vaultMasterKey []byte) (InitR
 	a.vpnTracker = vpnTracker
 	a.manager = mgr
 	a.geo = geoUpdater
+	a.diag = diagnostics.NewRunner(&diagInspectorAdapter{app: a})
 	a.initialized = true
 
 	mgr.SetVPNProvider(a)
@@ -611,6 +627,18 @@ func (a *App) dispatchInternal(method, payloadJSON string) (any, error) {
 		return a.handleUpdateGeoDB()
 	case "import_geo_db":
 		return a.handleImportGeoDB(payloadJSON)
+
+	// Exit IP risk, unlock & site routing diagnostics
+	case "diag_list_targets":
+		return a.handleDiagListTargets()
+	case "diag_check_exit_risk":
+		return a.handleDiagCheckExitRisk(payloadJSON)
+	case "diag_check_streaming":
+		return a.handleDiagCheckStreaming(payloadJSON)
+	case "diag_check_sites":
+		return a.handleDiagCheckSites(payloadJSON)
+	case "diag_check_custom_site":
+		return a.handleDiagCheckCustomSite(payloadJSON)
 
 	default:
 		return nil, fmt.Errorf("未知的 RPC 方法: %q", method)
@@ -2191,6 +2219,370 @@ func (a *App) handleImportGeoDB(payloadJSON string) (model.GeoDBStatus, error) {
 	}
 	_ = a.reloadIfRunning(context.Background())
 	return status, nil
+}
+
+// --- RPC Handlers: Exit Risk, Unlock & Site Routing Diagnostics ---
+
+func (a *App) handleDiagListTargets() ([]model.DiagnosticsTargetOption, error) {
+	a.mu.RLock()
+	diag := a.diag
+	a.mu.RUnlock()
+	if diag == nil {
+		return []model.DiagnosticsTargetOption{}, nil
+	}
+	return diag.ListTargets(), nil
+}
+
+func (a *App) handleDiagCheckExitRisk(payloadJSON string) (model.ExitRiskReport, error) {
+	var req model.DiagnosticsRequest
+	if err := decodePayload(payloadJSON, &req); err != nil {
+		return model.ExitRiskReport{}, err
+	}
+	a.mu.RLock()
+	diag := a.diag
+	a.mu.RUnlock()
+	if diag == nil {
+		return model.ExitRiskReport{}, errors.New("诊断引擎尚未初始化")
+	}
+	rep := diag.RunExitRisk(context.Background(), req, func(ev model.DiagnosticsProgressEvent) {
+		a.Emit(EventDiagnosticsProgress, ev)
+	})
+	return rep, nil
+}
+
+func (a *App) handleDiagCheckStreaming(payloadJSON string) (model.StreamingReport, error) {
+	var req model.DiagnosticsRequest
+	if err := decodePayload(payloadJSON, &req); err != nil {
+		return model.StreamingReport{}, err
+	}
+	a.mu.RLock()
+	diag := a.diag
+	a.mu.RUnlock()
+	if diag == nil {
+		return model.StreamingReport{}, errors.New("诊断引擎尚未初始化")
+	}
+	rep := diag.RunStreaming(context.Background(), req, func(ev model.DiagnosticsProgressEvent) {
+		a.Emit(EventDiagnosticsProgress, ev)
+	})
+	return rep, nil
+}
+
+func (a *App) handleDiagCheckSites(payloadJSON string) (model.SiteConnectivityReport, error) {
+	var req model.DiagnosticsRequest
+	if err := decodePayload(payloadJSON, &req); err != nil {
+		return model.SiteConnectivityReport{}, err
+	}
+	a.mu.RLock()
+	diag := a.diag
+	a.mu.RUnlock()
+	if diag == nil {
+		return model.SiteConnectivityReport{}, errors.New("诊断引擎尚未初始化")
+	}
+	rep := diag.RunSiteMatrix(context.Background(), req, func(ev model.DiagnosticsProgressEvent) {
+		a.Emit(EventDiagnosticsProgress, ev)
+	})
+	return rep, nil
+}
+
+func (a *App) handleDiagCheckCustomSite(payloadJSON string) (model.SiteRouteItem, error) {
+	var req model.CustomSiteTestRequest
+	if err := decodePayload(payloadJSON, &req); err != nil {
+		return model.SiteRouteItem{}, err
+	}
+	a.mu.RLock()
+	diag := a.diag
+	a.mu.RUnlock()
+	if diag == nil {
+		return model.SiteRouteItem{}, errors.New("诊断引擎尚未初始化")
+	}
+	return diag.RunCustomSite(context.Background(), req), nil
+}
+
+// diagInspectorAdapter bridges bridge.App subsystems into diagnostics.RuntimeInspector.
+type diagInspectorAdapter struct {
+	app *App
+}
+
+var _ diagnostics.RuntimeInspector = (*diagInspectorAdapter)(nil)
+
+func (d *diagInspectorAdapter) RuntimeStatus() model.ProxyRuntimeStatus {
+	d.app.mu.RLock()
+	mgr := d.app.manager
+	d.app.mu.RUnlock()
+	if mgr == nil {
+		return model.ProxyRuntimeStatus{}
+	}
+	return mgr.Status()
+}
+
+func (d *diagInspectorAdapter) MobileConfig() model.MobileConfig {
+	d.app.mu.RLock()
+	st := d.app.store
+	d.app.mu.RUnlock()
+	if st == nil {
+		return model.DefaultMobileConfig()
+	}
+	return st.GetConfig()
+}
+
+func (d *diagInspectorAdapter) PrimaryGroupName() string {
+	d.app.mu.RLock()
+	mgr := d.app.manager
+	d.app.mu.RUnlock()
+	if mgr == nil {
+		return proxycore.GroupNameMain
+	}
+	return mgr.PrimaryGroupName()
+}
+
+func (d *diagInspectorAdapter) EffectiveGroupChain(groupName string) (string, []string, bool) {
+	d.app.mu.RLock()
+	mgr := d.app.manager
+	d.app.mu.RUnlock()
+	if mgr == nil {
+		return "", nil, false
+	}
+	return mgr.EffectiveGroupChain(groupName)
+}
+
+func (d *diagInspectorAdapter) HasAutoSwitchGroups() bool {
+	d.app.mu.RLock()
+	mgr := d.app.manager
+	d.app.mu.RUnlock()
+	if mgr == nil {
+		return false
+	}
+	return mgr.HasAutoSwitchGroups()
+}
+
+func (d *diagInspectorAdapter) LookupRuntimeProxy(name string, nodeID string) (constant.Proxy, string, bool) {
+	d.app.mu.RLock()
+	mgr := d.app.manager
+	d.app.mu.RUnlock()
+	if mgr == nil {
+		return nil, "", false
+	}
+	return mgr.LookupRuntimeProxy(name, nodeID)
+}
+
+func (d *diagInspectorAdapter) MatchRoute(ctx context.Context, host string, port uint16) model.RouteMatchInfo {
+	d.app.mu.RLock()
+	mgr := d.app.manager
+	d.app.mu.RUnlock()
+	if mgr == nil {
+		return model.RouteMatchInfo{
+			Mode:        "rule",
+			RuleType:    "STOPPED",
+			RuleDisplay: "内核未运行",
+			TargetGroup: "DIRECT",
+			Outbound:    "DIRECT",
+			Chains:      []string{"DIRECT"},
+			Action:      "direct",
+		}
+	}
+	return mgr.MatchRoute(ctx, host, port)
+}
+
+func (d *diagInspectorAdapter) LookupCountryCodeOffline(ipStr string) string {
+	d.app.mu.RLock()
+	mgr := d.app.manager
+	d.app.mu.RUnlock()
+	if mgr == nil {
+		return ""
+	}
+	return mgr.LookupCountryCodeOffline(ipStr)
+}
+
+func (d *diagInspectorAdapter) FindNodeTarget(id, name string) (diagnostics.NodeCandidate, bool) {
+	d.app.mu.RLock()
+	st := d.app.store
+	d.app.mu.RUnlock()
+	if st == nil {
+		return diagnostics.NodeCandidate{}, false
+	}
+
+	nodes := st.ListNodes()
+	trimID := strings.TrimSpace(id)
+	trimName := strings.TrimSpace(name)
+	cleanTarget := subscription.CleanNodeDisplayName(trimName)
+
+	var matched *model.ProxyNode
+	if trimID != "" {
+		for i := range nodes {
+			if nodes[i].ID == trimID {
+				matched = &nodes[i]
+				break
+			}
+		}
+	}
+	if matched == nil && trimName != "" {
+		for i := range nodes {
+			n := &nodes[i]
+			if strings.EqualFold(strings.TrimSpace(n.Name), trimName) ||
+				strings.EqualFold(strings.TrimSpace(n.OriginalName), trimName) ||
+				(cleanTarget != "" && strings.EqualFold(subscription.CleanNodeDisplayName(n.Name), cleanTarget)) {
+				matched = n
+				break
+			}
+		}
+	}
+	if matched == nil {
+		return diagnostics.NodeCandidate{}, false
+	}
+
+	rawCfg := make(map[string]any, len(matched.RawConfig)+6)
+	for k, v := range matched.RawConfig {
+		rawCfg[k] = v
+	}
+	rawCfg["name"] = matched.Name
+	if _, ok := rawCfg["type"]; !ok && matched.Type != "" {
+		rawCfg["type"] = matched.Type
+	}
+	if _, ok := rawCfg["server"]; !ok && matched.Server != "" {
+		rawCfg["server"] = matched.Server
+	}
+	if _, ok := rawCfg["port"]; !ok && matched.Port > 0 {
+		rawCfg["port"] = matched.Port
+	}
+	if _, ok := rawCfg["udp"]; !ok && matched.SupportUDP {
+		rawCfg["udp"] = true
+	}
+
+	cc := model.NormalizeCountryCode(matched.NameCountry)
+	return diagnostics.NodeCandidate{
+		ID:          matched.ID,
+		Name:        matched.Name,
+		DisplayName: subscription.CleanNodeDisplayName(matched.Name),
+		Protocol:    model.ShortProtocolTag(matched.Type),
+		CountryCode: cc,
+		CountryName: subscription.ResolveCountryLabelZh(cc, matched.CountryName),
+		RawConfig:   rawCfg,
+	}, true
+}
+
+func (d *diagInspectorAdapter) FindVPNTarget(id, name string) (diagnostics.VPNCandidate, bool) {
+	d.app.mu.RLock()
+	vs := d.app.vpnStore
+	vv := d.app.vpnVault
+	d.app.mu.RUnlock()
+	if vs == nil {
+		return diagnostics.VPNCandidate{}, false
+	}
+
+	profiles := vs.List()
+	trimID := strings.TrimSpace(id)
+	trimName := strings.TrimSpace(name)
+
+	var matched *model.VPNProfileRecord
+	if trimID != "" {
+		for i := range profiles {
+			if profiles[i].ID == trimID {
+				matched = &profiles[i]
+				break
+			}
+		}
+	}
+	if matched == nil && trimName != "" {
+		for i := range profiles {
+			p := &profiles[i]
+			sanitized := vpn.SanitizeRuntimeProxyName(p.Protocol, p.Name, p.ID)
+			if strings.EqualFold(strings.TrimSpace(p.Name), trimName) || strings.EqualFold(sanitized, trimName) {
+				matched = p
+				if p.Enabled {
+					break
+				}
+			}
+		}
+	}
+	if matched == nil {
+		return diagnostics.VPNCandidate{}, false
+	}
+
+	var secrets vpn.VPNSecretBundle
+	if vv != nil {
+		secrets, _ = vv.Get(matched.ID)
+	}
+	outMap, buildErr := vpn.BuildOutboundMap(*matched, secrets, matched.Name, "")
+	return diagnostics.VPNCandidate{
+		ID:          matched.ID,
+		Name:        matched.Name,
+		DisplayName: subscription.CleanNodeDisplayName(matched.Name),
+		Protocol:    model.VPNProtocolDisplayName(matched.Protocol),
+		Enabled:     matched.Enabled,
+		OutboundMap: outMap,
+		BuildErr:    buildErr,
+	}, true
+}
+
+func (d *diagInspectorAdapter) ListTargets() []model.DiagnosticsTargetOption {
+	d.app.mu.RLock()
+	st := d.app.store
+	vs := d.app.vpnStore
+	mgr := d.app.manager
+	d.app.mu.RUnlock()
+
+	running := mgr != nil && mgr.IsRunning()
+	var vpnRuntimeNames map[string]string
+	if running {
+		vpnRuntimeNames = mgr.VPNRuntimeNames()
+	}
+
+	out := make([]model.DiagnosticsTargetOption, 0)
+
+	if st != nil {
+		for _, n := range st.ListNodes() {
+			if n.Disabled {
+				continue
+			}
+			active := false
+			name := n.Name
+			if running {
+				if _, rtName, ok := mgr.LookupRuntimeProxy(n.Name, n.ID); ok {
+					active = true
+					if rtName != "" {
+						name = rtName
+					}
+				}
+			}
+			cc := model.NormalizeCountryCode(n.NameCountry)
+			out = append(out, model.DiagnosticsTargetOption{
+				ID:              n.ID,
+				Name:            name,
+				DisplayName:     subscription.CleanNodeDisplayName(name),
+				Kind:            "node",
+				Protocol:        model.ShortProtocolTag(n.Type),
+				CountryCode:     cc,
+				CountryName:     subscription.ResolveCountryLabelZh(cc, n.CountryName),
+				ActiveInRuntime: active,
+			})
+		}
+	}
+
+	if vs != nil {
+		for _, rec := range vs.ListEnabled() {
+			rtName := ""
+			if vpnRuntimeNames != nil {
+				rtName = strings.TrimSpace(vpnRuntimeNames[rec.ID])
+			}
+			active := rtName != ""
+			name := rec.Name
+			if active {
+				name = rtName
+			}
+			out = append(out, model.DiagnosticsTargetOption{
+				ID:              rec.ID,
+				Name:            name,
+				DisplayName:     subscription.CleanNodeDisplayName(rec.Name),
+				Kind:            "vpn",
+				Protocol:        model.VPNProtocolDisplayName(rec.Protocol),
+				CountryCode:     "",
+				CountryName:     "",
+				ActiveInRuntime: active,
+			})
+		}
+	}
+
+	return out
 }
 
 // --- Internal Helpers ---
