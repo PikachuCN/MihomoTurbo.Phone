@@ -1,22 +1,24 @@
 ﻿<#
 .SYNOPSIS
-    MihomoTurbo 手机版一键版本预览、UTF-8 中文提交与 GitHub 自动发布脚本。
+    MihomoTurbo 手机版一键版本预览、UTF-8 中文提交与触发 GitHub 编译发布脚本。
 .DESCRIPTION
+    普通 git push 仅同步分支代码，不会触发 GitHub Actions 编译与发布。
+    执行本脚本可完成：
     1. 预览下一次自动递进的版本号与中文 Release Notes（-DryRun）。
-    2. 按项目 UTF-8 中文规范安全提交代码并推送至 GitHub（触发 GitHub Actions 自动编译、递进版本号并发布 Release）。
-    3. 支持通过 -Tag / -Bump / -Version 本地显式打标发布，或通过 -LocalBuild 带自动版本号执行本地 APK 打包。
+    2. 按项目 UTF-8 中文规范安全提交代码，推送分支并自动创建/推送 vX.Y.Z 发布标签，触发 GitHub Actions 编译并发布 Release。
+    3. 支持通过 -Bump / -Version 显式指定版本递进或目标版本号，或通过 -LocalBuild 带自动版本号执行本地 APK 打包。
 .EXAMPLE
-    # 预览下次推送将生成的版本号与发布说明（不修改仓库、不推送）
+    # 预览下次发布将生成的版本号与发布说明（不修改仓库、不打标、不推送）
     .\scripts\publish-release.ps1 -DryRun
 .EXAMPLE
-    # 暂存全部改动、以 UTF-8 中文提交并推送至 main，触发 GitHub Actions 自动递增版本并发布 Release
+    # 暂存全部改动、以 UTF-8 中文提交、推送 main 并自动打标推送，触发 GitHub Actions 编译发布
     .\scripts\publish-release.ps1 -All -CommitMessage "新增(诊断): 上线出口 IP 纯净度检测与 20 站分流诊断"
 .EXAMPLE
-    # 推送当前已提交的 main 分支改动并触发自动发布
+    # 将当前已提交的 main 分支推送并自动打标，触发 GitHub Actions 编译发布
     .\scripts\publish-release.ps1
 .EXAMPLE
-    # 显式跃升次版本号并在本地打标推送
-    .\scripts\publish-release.ps1 -Tag -Bump minor
+    # 显式跃升次版本号并打标推送触发编译发布
+    .\scripts\publish-release.ps1 -Bump minor
 #>
 [CmdletBinding()]
 param(
@@ -195,7 +197,8 @@ try {
     }
 
     # 3. 计算本次发布计划与中文 Release Notes
-    $eventMode = if ($DryRun -or $LocalBuild) { "local" } else { "push" }
+    # -LocalBuild 允许在当前提交已打标的情况下本地构包；-DryRun 与正式发布均使用 push 判定规则以保证预测一致
+    $eventMode = if ($LocalBuild) { "local" } else { "push" }
     $plan = Get-VersionPlan -PythonExe $pythonExe -RepoSlug $repoSlug -NotesOutPath $tempNotes -EventMode $eventMode
 
     Write-Host ""
@@ -228,7 +231,7 @@ try {
             throw "本地构建失败，退出码 $LASTEXITCODE"
         }
     } else {
-        # 4. 推送前分支与工作区保护检查
+        # 4. 推送前分支、工作区与发布资格检查
         if ($currentBranch -ne $Branch) {
             throw "当前所在分支为 '$currentBranch'，与目标发布分支 '$Branch' 不一致。请切换分支或显式传入 -Branch $currentBranch。"
         }
@@ -240,25 +243,40 @@ try {
             }
         }
 
-        $useExplicitTag = $Tag.IsPresent -or (-not [string]::IsNullOrWhiteSpace($Version)) -or ($Bump -ne "auto")
-        if ($useExplicitTag) {
-            $tagName = $plan.tag
-            $existingTag = (& git -C $repoRoot tag --list $tagName)
-            if ($existingTag) {
-                throw "标签 $tagName 已存在，请检查版本或通过 -Version 指定新版本号。"
-            }
-            Write-Host ""
-            Write-Host "[步骤 3] 创建本地附注标签 $tagName 并推送至 $Remote..."
-            Invoke-Git -GitArgs @("tag", "-a", $tagName, "-m", "发布 $tagName")
-            Invoke-Git -GitArgs @("push", $Remote, $Branch)
-            Invoke-Git -GitArgs @("push", $Remote, $tagName)
-            Write-Host "[完成] 已推送分支 $Branch 与标签 $tagName，GitHub Actions 将按该标签自动编译并发布 Release。"
-        } else {
-            Write-Host ""
-            Write-Host "[步骤 3] 推送分支 $Branch 至 $Remote（GitHub Actions 将自动递进版本号并发布 Release）..."
-            Invoke-Git -GitArgs @("push", $Remote, $Branch)
-            Write-Host "[完成] 推送成功。"
+        if (-not $plan.should_release) {
+            $reason = if ($plan.skip_reason) { $plan.skip_reason } else { "当前不满足自动发版条件" }
+            throw "本次未触发发布：$reason。若仅需同步代码（不触发 GitHub 编译），请直接使用 git push；若需强制发版，请显式传入 -Bump patch 或 -Version X.Y.Z。"
         }
+
+        # 保留 -Tag 开关兼容旧用法；当前发布模式默认始终由本脚本打标并推送标签以触发 GitHub 编译发布
+        $null = $Tag.IsPresent
+        $tagName = $plan.tag
+
+        $existingLocalTag = @(& git -C $repoRoot tag --list $tagName)
+        if ($existingLocalTag.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($existingLocalTag[0])) {
+            throw "本地标签 $tagName 已存在，请检查版本或通过 -Version 指定新版本号。"
+        }
+
+        if (-not $Offline) {
+            $remoteTagCheck = @(& git -C $repoRoot ls-remote --tags $Remote "refs/tags/$tagName" 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $remoteTagCheck.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($remoteTagCheck[0])) {
+                throw "远端 $Remote 已存在标签 $tagName，请先同步标签或通过 -Version 指定新版本号。"
+            }
+        }
+
+        Write-Host ""
+        Write-Host "[步骤 3] 先推送分支 $Branch 至 $Remote（普通分支推送不触发 GitHub 编译）..."
+        Invoke-Git -GitArgs @("push", $Remote, $Branch)
+
+        Write-Host "[步骤 4] 创建附注发布标签 $tagName 并推送至 $Remote，触发 GitHub Actions 编译发布..."
+        Invoke-Git -GitArgs @("tag", "-a", $tagName, "-m", "发布 $tagName")
+        try {
+            Invoke-Git -GitArgs @("push", $Remote, $tagName)
+        } catch {
+            Write-Warning "分支 $Branch 已推送且本地已创建标签 $tagName，但推送标签失败。网络恢复后可执行 'git push $Remote $tagName' 重试，或执行 'git tag -d $tagName' 撤销本地标签。"
+            throw
+        }
+        Write-Host "[完成] 已推送分支 $Branch 与发布标签 $tagName，GitHub Actions 已开始自动编译并发布 Release。"
 
         if ($repoSlug) {
             Write-Host ""

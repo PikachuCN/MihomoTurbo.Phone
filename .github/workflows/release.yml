@@ -1,9 +1,9 @@
 name: 自动编译与发布 Release
 
 on:
+  # 仅在推送 vX.Y.Z 发布标签（由 scripts/publish-release.ps1 创建推送）或手动触发时编译发版；
+  # 普通 git push 分支不会触发 GitHub 编译与发布。
   push:
-    branches:
-      - main
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
   workflow_dispatch:
@@ -126,7 +126,7 @@ jobs:
             echo "- 当前基线版本：\`${{ steps.version.outputs.tag }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 运行版本脚本单元测试
+      - name: 运行发布脚本单元测试
         if: steps.version.outputs.should_release == 'true'
         run: python3 -m unittest discover -s scripts -p "test_*.py" -v
 
@@ -321,6 +321,30 @@ jobs:
 
           ls -lh "$DIST_DIR"
 
+      - name: 生成 Cloudflare R2 更新清单 (latest.json)
+        id: manifest
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          APP_TAG: ${{ steps.version.outputs.tag }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          NOTES_FILE: ${{ steps.version.outputs.notes_file }}
+        run: |
+          set -euo pipefail
+          MANIFEST_FILE="$RUNNER_TEMP/latest.json"
+          rm -f "$MANIFEST_FILE"
+          python3 scripts/r2_manifest.py \
+            --dist-dir "$GITHUB_WORKSPACE/dist" \
+            --version "$APP_VERSION" \
+            --tag "$APP_TAG" \
+            --version-code "$APP_VERSION_CODE" \
+            --notes-file "$NOTES_FILE" \
+            --signing-mode "$SIGNING_MODE" \
+            --output "$MANIFEST_FILE"
+          echo "manifest_file=$MANIFEST_FILE" >> "$GITHUB_OUTPUT"
+          cat "$MANIFEST_FILE"
+
       - name: 清理临时签名密钥文件
         if: always()
         run: rm -f "$RUNNER_TEMP/mihomoturbo-release.keystore"
@@ -365,4 +389,177 @@ jobs:
             echo "### 已成功发布 MihomoTurbo ${APP_TAG}"
             echo ""
             cat "$NOTES_FILE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 同步发布产物至 Cloudflare R2
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          APP_TAG: ${{ steps.version.outputs.tag }}
+          MANIFEST_FILE: ${{ steps.manifest.outputs.manifest_file }}
+          IS_DRAFT: ${{ inputs.draft || false }}
+          IS_PRERELEASE: ${{ inputs.prerelease || false }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_PREFIX: ${{ secrets.R2_PREFIX }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$IS_DRAFT" == "true" ]]; then
+            echo "当前发布为 Draft 草稿模式，跳过 Cloudflare R2 同步"
+            {
+              echo ""
+              echo "### Cloudflare R2 同步结果"
+              echo ""
+              echo "- 状态：已跳过（当前为 Draft 草稿发布，草稿不会同步至 R2）"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          MISSING_SECRETS=()
+          [[ -n "${R2_ENDPOINT//[[:space:]]/}" ]] || MISSING_SECRETS+=("R2_ENDPOINT")
+          [[ -n "${R2_BUCKET//[[:space:]]/}" ]] || MISSING_SECRETS+=("R2_BUCKET")
+          [[ -n "${R2_ACCESS_KEY_ID//[[:space:]]/}" ]] || MISSING_SECRETS+=("R2_ACCESS_KEY_ID")
+          [[ -n "${R2_SECRET_ACCESS_KEY//[[:space:]]/}" ]] || MISSING_SECRETS+=("R2_SECRET_ACCESS_KEY")
+
+          if [[ ${#MISSING_SECRETS[@]} -eq 4 ]]; then
+            echo "未配置 Cloudflare R2 相关 Secrets，自动跳过 R2 同步"
+            {
+              echo ""
+              echo "### Cloudflare R2 同步结果"
+              echo ""
+              echo "- 状态：已跳过（未配置 \`R2_ENDPOINT\`、\`R2_BUCKET\`、\`R2_ACCESS_KEY_ID\`、\`R2_SECRET_ACCESS_KEY\`）"
+              echo "- 提示：如需启用在线升级自动同步，请在仓库 \`Settings -> Secrets and variables -> Actions\` 配置上述 4 项必填 Secrets。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [[ ${#MISSING_SECRETS[@]} -gt 0 ]]; then
+            echo "Cloudflare R2 配置不完整，缺少以下必填 Secrets: ${MISSING_SECRETS[*]}" >&2
+            {
+              echo ""
+              echo "### Cloudflare R2 同步结果"
+              echo ""
+              echo "- 状态：失败（R2 Secrets 配置不完整）"
+              echo "- 缺失项：\`${MISSING_SECRETS[*]}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if ! command -v aws >/dev/null 2>&1; then
+            echo "未在 Runner 环境中找到 aws CLI，无法上传至 Cloudflare R2" >&2
+            exit 1
+          fi
+
+          if [[ ! -f "$MANIFEST_FILE" ]]; then
+            echo "未找到 R2 更新清单文件: $MANIFEST_FILE" >&2
+            exit 1
+          fi
+
+          CLEAN_ENDPOINT="$(printf '%s' "$R2_ENDPOINT" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's#/*$##')"
+          CLEAN_BUCKET="$(printf '%s' "$R2_BUCKET" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          CLEAN_ACCESS_KEY="$(printf '%s' "$R2_ACCESS_KEY_ID" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          CLEAN_SECRET_KEY="$(printf '%s' "$R2_SECRET_ACCESS_KEY" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          CLEAN_PREFIX="$(printf '%s' "$R2_PREFIX" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's#^/*##' -e 's#/*$##')"
+          CLEAN_PUBLIC_URL="$(printf '%s' "$R2_PUBLIC_BASE_URL" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's#/*$##')"
+
+          if [[ -n "$CLEAN_PREFIX" ]]; then
+            KEY_PREFIX="${CLEAN_PREFIX}/"
+          else
+            KEY_PREFIX=""
+          fi
+
+          export AWS_ACCESS_KEY_ID="$CLEAN_ACCESS_KEY"
+          export AWS_SECRET_ACCESS_KEY="$CLEAN_SECRET_KEY"
+          export AWS_DEFAULT_REGION="auto"
+          export AWS_EC2_METADATA_DISABLED="true"
+          export AWS_REQUEST_CHECKSUM_CALCULATION="when_required"
+          export AWS_RESPONSE_CHECKSUM_VALIDATION="when_required"
+
+          DIST_DIR="$GITHUB_WORKSPACE/dist"
+          shopt -s nullglob
+          APK_FILES=("$DIST_DIR"/*.apk)
+          shopt -u nullglob
+          if [[ ${#APK_FILES[@]} -eq 0 ]]; then
+            echo "未在 $DIST_DIR 中找到待上传的 APK 文件" >&2
+            exit 1
+          fi
+
+          UPLOADED_KEYS=()
+          # 阶段 1：先上传版本归档产物（APK 与 SHA256SUMS.txt，长期不可变缓存）
+          for apk in "${APK_FILES[@]}"; do
+            fname="$(basename "$apk")"
+            key="${KEY_PREFIX}releases/${APP_TAG}/${fname}"
+            echo "正在上传 APK 至 R2: ${CLEAN_BUCKET}/${key}"
+            aws s3api put-object \
+              --endpoint-url "$CLEAN_ENDPOINT" \
+              --bucket "$CLEAN_BUCKET" \
+              --key "$key" \
+              --body "$apk" \
+              --content-type "application/vnd.android.package-archive" \
+              --cache-control "public, max-age=31536000, immutable" \
+              >/dev/null
+            UPLOADED_KEYS+=("$key")
+          done
+
+          SUMS_FILE="$DIST_DIR/SHA256SUMS.txt"
+          if [[ ! -f "$SUMS_FILE" ]]; then
+            echo "未找到校验文件: $SUMS_FILE" >&2
+            exit 1
+          fi
+          SUMS_KEY="${KEY_PREFIX}releases/${APP_TAG}/SHA256SUMS.txt"
+          echo "正在上传校验文件至 R2: ${CLEAN_BUCKET}/${SUMS_KEY}"
+          aws s3api put-object \
+            --endpoint-url "$CLEAN_ENDPOINT" \
+            --bucket "$CLEAN_BUCKET" \
+            --key "$SUMS_KEY" \
+            --body "$SUMS_FILE" \
+            --content-type "text/plain; charset=utf-8" \
+            --cache-control "public, max-age=31536000, immutable" \
+            >/dev/null
+          UPLOADED_KEYS+=("$SUMS_KEY")
+
+          # 阶段 2：归档产物全部成功后，仅正式版最后原子覆盖 latest.json
+          LATEST_KEY="${KEY_PREFIX}latest.json"
+          LATEST_UPDATED="false"
+          if [[ "$IS_PRERELEASE" != "true" ]]; then
+            echo "正在原子覆盖更新清单至 R2: ${CLEAN_BUCKET}/${LATEST_KEY}"
+            aws s3api put-object \
+              --endpoint-url "$CLEAN_ENDPOINT" \
+              --bucket "$CLEAN_BUCKET" \
+              --key "$LATEST_KEY" \
+              --body "$MANIFEST_FILE" \
+              --content-type "application/json; charset=utf-8" \
+              --cache-control "no-cache, no-store, must-revalidate" \
+              >/dev/null
+            UPLOADED_KEYS+=("$LATEST_KEY")
+            LATEST_UPDATED="true"
+          else
+            echo "当前为 Pre-release 预发布，已归档版本产物并跳过覆盖 latest.json"
+          fi
+
+          {
+            echo ""
+            echo "### Cloudflare R2 同步结果"
+            echo ""
+            echo "- 状态：同步成功"
+            echo "- 目标存储桶：\`${CLEAN_BUCKET}\`"
+            echo "- 归档目录：\`${KEY_PREFIX}releases/${APP_TAG}/\`"
+            if [[ "$LATEST_UPDATED" == "true" ]]; then
+              echo "- 更新 \`latest.json\`：已原子覆盖（\`${LATEST_KEY}\`）"
+            else
+              echo "- 更新 \`latest.json\`：已跳过（Pre-release 预发布不覆盖正式版清单）"
+            fi
+            if [[ -n "$CLEAN_PUBLIC_URL" ]]; then
+              if [[ "$LATEST_UPDATED" == "true" ]]; then
+                echo "- 清单预览地址：${CLEAN_PUBLIC_URL}/${LATEST_KEY}"
+              fi
+              echo "- 归档目录预览：${CLEAN_PUBLIC_URL}/${KEY_PREFIX}releases/${APP_TAG}/"
+            fi
+            echo "- 已上传对象（共 ${#UPLOADED_KEYS[@]} 项）："
+            for obj_key in "${UPLOADED_KEYS[@]}"; do
+              echo "  - \`${obj_key}\`"
+            done
           } >> "$GITHUB_STEP_SUMMARY"
