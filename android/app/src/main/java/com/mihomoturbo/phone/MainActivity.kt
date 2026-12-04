@@ -82,7 +82,9 @@ import com.mihomoturbo.phone.ui.theme.MihomoSkinBackdrop
 import com.mihomoturbo.phone.ui.theme.MihomoTextStyles
 import com.mihomoturbo.phone.ui.theme.MihomoTheme
 import com.mihomoturbo.phone.ui.vpn.VpnCenterScreen
+import com.mihomoturbo.phone.update.AppInstaller
 import kotlinx.coroutines.delay
+import java.io.File
 
 /**
  * MihomoTurbo 手机版单 Activity 主入口。
@@ -92,6 +94,7 @@ class MainActivity : ComponentActivity() {
 
     private var pendingVpnPermissionIsReload: Boolean = false
     private var notificationPermissionRequested: Boolean = false
+    private var pendingInstallApkFile: File? = null
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -103,6 +106,20 @@ class MainActivity : ComponentActivity() {
             granted = granted,
             isReload = isReload,
         )
+    }
+
+    private val unknownSourcesPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        val apkFile = pendingInstallApkFile
+        pendingInstallApkFile = null
+        if (apkFile == null || !apkFile.isFile) return@registerForActivityResult
+        val stateHolder = MihomoApplication.from(this).stateHolder
+        if (AppInstaller.canRequestPackageInstalls(this)) {
+            launchApkInstaller(apkFile)
+        } else {
+            stateHolder.showToast("尚未开启「允许安装未知应用」权限，请授权后重试安装", isError = true)
+        }
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -135,6 +152,7 @@ class MainActivity : ComponentActivity() {
                     uiState = uiState,
                     stateHolder = stateHolder,
                     onRequestVpnPermission = ::launchVpnPermission,
+                    onInstallUpdateApk = ::handleInstallUpdateApk,
                 )
             }
         }
@@ -144,6 +162,35 @@ class MainActivity : ComponentActivity() {
         ensureNotificationPermissionIfNeeded()
         pendingVpnPermissionIsReload = isReload
         vpnPermissionLauncher.launch(intent)
+    }
+
+    private fun handleInstallUpdateApk(apkFile: File) {
+        val stateHolder = MihomoApplication.from(this).stateHolder
+        if (!apkFile.isFile) {
+            stateHolder.showToast("安装包文件不存在，请重新下载", isError = true)
+            return
+        }
+        if (!AppInstaller.canRequestPackageInstalls(this)) {
+            pendingInstallApkFile = apkFile
+            stateHolder.showToast("请先开启「允许安装未知应用」权限")
+            runCatching {
+                unknownSourcesPermissionLauncher.launch(AppInstaller.createInstallPermissionIntent(this))
+            }.onFailure { err ->
+                pendingInstallApkFile = null
+                stateHolder.showToast("无法打开安装权限设置：${err.message ?: "未知错误"}", isError = true)
+            }
+            return
+        }
+        launchApkInstaller(apkFile)
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        val stateHolder = MihomoApplication.from(this).stateHolder
+        runCatching {
+            startActivity(AppInstaller.createInstallApkIntent(this, apkFile))
+        }.onFailure { err ->
+            stateHolder.showToast("拉起系统安装器失败：${err.message ?: "未知错误"}", isError = true)
+        }
     }
 
     private fun ensureNotificationPermissionIfNeeded() {
@@ -177,6 +224,7 @@ private fun MihomoMainShell(
     uiState: AppUiState,
     stateHolder: AppStateHolder,
     onRequestVpnPermission: (intent: Intent, isReload: Boolean) -> Unit,
+    onInstallUpdateApk: (File) -> Unit,
 ) {
     val colors = MihomoTheme.colors
 
@@ -284,6 +332,7 @@ private fun MihomoMainShell(
                             uiState = uiState,
                             stateHolder = stateHolder,
                             onRequestVpnPermission = onRequestVpnPermission,
+                            onInstallUpdateApk = onInstallUpdateApk,
                         )
                     }
                 }
@@ -340,6 +389,7 @@ private fun MihomoMainShell(
                 subscriptionCount = uiState.subscriptions.size,
                 diagHighRisk = diagHighRisk,
                 diagHasWarn = diagHasWarn,
+                hasUpdateAvailable = uiState.update.hasUpdate,
                 onSelectTab = { tab -> selectedTabName = tab.name },
             )
         }
@@ -639,6 +689,7 @@ private fun MihomoBottomNavBar(
     subscriptionCount: Int,
     diagHighRisk: Boolean,
     diagHasWarn: Boolean,
+    hasUpdateAvailable: Boolean,
     onSelectTab: (MainTab) -> Unit,
 ) {
     val colors = MihomoTheme.colors
@@ -677,10 +728,12 @@ private fun MihomoBottomNavBar(
                         else -> SemanticTone.Neutral
                     }
                     MainTab.SUBSCRIPTIONS -> SemanticTone.Neutral
+                    MainTab.SETTINGS -> if (hasUpdateAvailable) SemanticTone.Accent else SemanticTone.Neutral
                     else -> SemanticTone.Neutral
                 }
                 val showAlertDot = (tab == MainTab.VPN && (vpnAuthNeeded || vpnHasError)) ||
-                    (tab == MainTab.DIAGNOSTICS && (diagHighRisk || diagHasWarn))
+                    (tab == MainTab.DIAGNOSTICS && (diagHighRisk || diagHasWarn)) ||
+                    (tab == MainTab.SETTINGS && hasUpdateAvailable)
 
                 BottomNavItem(
                     tab = tab,
@@ -807,7 +860,11 @@ private fun BottomNavItem(
                     )
                 }
             } else if (showAlertDot) {
-                val dotColor = if (badgeTone == SemanticTone.Rose) colors.rose else colors.amber
+                val dotColor = when (badgeTone) {
+                    SemanticTone.Rose -> colors.rose
+                    SemanticTone.Accent -> colors.accent
+                    else -> colors.amber
+                }
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)

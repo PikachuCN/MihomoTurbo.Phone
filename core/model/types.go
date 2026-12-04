@@ -144,6 +144,7 @@ type MobileConfig struct {
 	MemoryLimitMB         int                    `json:"memoryLimitMb"`                   // default 64 (mobile tuned 32..512)
 	ThemeMode             string                 `json:"themeMode"`                       // "system", "light", "dark"
 	Appearance            MobileAppearanceConfig `json:"appearance"`                      // built-in optical skin & material settings
+	UpdateServerURL       string                 `json:"updateServerUrl,omitempty"`       // user-configured online update server URL (empty by default)
 	SelectedNodes         map[string]string      `json:"selectedNodes"`                   // group name -> selected proxy name
 }
 
@@ -165,6 +166,7 @@ func DefaultMobileConfig() MobileConfig {
 		MemoryLimitMB:       DefaultMemoryLimitMB,
 		ThemeMode:           "system",
 		Appearance:          DefaultMobileAppearance(),
+		UpdateServerURL:     "",
 		SelectedNodes:       map[string]string{},
 	}
 }
@@ -249,6 +251,7 @@ func NormalizeMobileConfig(cfg *MobileConfig) {
 	}
 
 	NormalizeMobileAppearance(&cfg.Appearance)
+	cfg.UpdateServerURL = strings.TrimSpace(cfg.UpdateServerURL)
 
 	if cfg.SelectedNodes == nil {
 		cfg.SelectedNodes = map[string]string{}

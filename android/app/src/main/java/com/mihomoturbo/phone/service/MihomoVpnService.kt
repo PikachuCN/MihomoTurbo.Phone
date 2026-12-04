@@ -16,6 +16,8 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.view.View
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -24,6 +26,7 @@ import com.mihomoturbo.phone.R
 import com.mihomoturbo.phone.core.CoreBridge
 import com.mihomoturbo.phone.core.MobileConfig
 import com.mihomoturbo.phone.data.AppUiState
+import com.mihomoturbo.phone.ui.components.cleanNodeDisplayName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -429,13 +432,32 @@ class MihomoVpnService : VpnService() {
         }
 
         val speedText = "↑ ${formatSpeed(state.latestTraffic.upBps)}  ↓ ${formatSpeed(state.latestTraffic.downBps)}"
-        val nodeLabel = status.selectedNode.ifBlank {
-            if (status.tunActive) "虚拟网卡运行中" else "本地代理 :${status.mixedPort}"
+        val nodeLabel = resolveNotificationNodeText(
+            selectedNode = status.selectedNode,
+            tunActive = status.tunActive,
+            mixedPort = status.mixedPort,
+        )
+        val nodeLineText = if (isConnecting) {
+            NOTIFICATION_CONNECTING_TEXT
+        } else {
+            nodeLabel
         }
-        val contentText = if (isConnecting) {
-            "正在初始化代理路由与加密隧道"
+        val fallbackContent = if (isConnecting) {
+            NOTIFICATION_CONNECTING_TEXT
         } else {
             "$nodeLabel · $speedText"
+        }
+
+        val views = RemoteViews(packageName, R.layout.notification_vpn_single_line).apply {
+            setTextViewText(R.id.notification_title, title)
+            setTextViewText(R.id.notification_node, nodeLineText)
+            if (isConnecting) {
+                setViewVisibility(R.id.notification_speed, View.GONE)
+                setTextViewText(R.id.notification_speed, "")
+            } else {
+                setViewVisibility(R.id.notification_speed, View.VISIBLE)
+                setTextViewText(R.id.notification_speed, speedText)
+            }
         }
 
         val openAppIntent = (packageManager.getLaunchIntentForPackage(packageName)
@@ -462,7 +484,10 @@ class MihomoVpnService : VpnService() {
         return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_mihomo)
             .setContentTitle(title)
-            .setContentText(contentText)
+            .setContentText(fallbackContent)
+            .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+            .setCustomContentView(views)
+            .setCustomBigContentView(views)
             .setContentIntent(openPendingIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -496,6 +521,7 @@ class MihomoVpnService : VpnService() {
         private const val NOTIFICATION_CHANNEL_ID = "mihomo_vpn_runtime"
         private const val NOTIFICATION_ID = 1001
         private const val NOTIFICATION_THROTTLE_MS = 1000L
+        private const val NOTIFICATION_CONNECTING_TEXT = "正在初始化代理路由与加密隧道"
         private const val REQUEST_OPEN_APP = 101
         private const val REQUEST_DISCONNECT = 102
 
@@ -545,5 +571,55 @@ class MihomoVpnService : VpnService() {
             }
             ContextCompat.startForegroundService(appCtx, intent)
         }
+    }
+}
+
+private val NOTIFICATION_WHITESPACE_REGEX = Regex("[\\r\\n\\t\\s\\u0085\\u2028\\u2029\\u00A0\\u3000]+")
+
+/**
+ * 清洗通知栏与快捷磁贴使用的节点名称：
+ * 1. 先通过 [cleanNodeDisplayName] 剥离国旗 Emoji 与变体修饰符；
+ * 2. 若输入仅含国旗/空白导致回退，则清为空串以便上层使用零表情默认文案；
+ * 3. 将换行、制表符与连续空白折叠为单个空格并裁剪首尾空白，确保严格单行。
+ */
+internal fun sanitizeNotificationSingleLine(raw: String): String {
+    if (raw.isBlank()) return ""
+    val cleaned = cleanNodeDisplayName(raw)
+    val withoutResidualFlags = stripResidualFlagCodePoints(cleaned)
+    return withoutResidualFlags
+        .replace(NOTIFICATION_WHITESPACE_REGEX, " ")
+        .trim()
+}
+
+private fun stripResidualFlagCodePoints(text: String): String {
+    if (text.isEmpty()) return ""
+    val sb = StringBuilder(text.length)
+    var i = 0
+    while (i < text.length) {
+        val cp = text.codePointAt(i)
+        val charCount = Character.charCount(cp)
+        val isFlagOrModifier = (cp in 0x1F1E6..0x1F1FF) ||
+            cp == 0xFE0F ||
+            cp == 0xFE0E ||
+            cp == 0x200D ||
+            (cp in 0xE0020..0xE007F)
+        if (!isFlagOrModifier) {
+            sb.appendCodePoint(cp)
+        }
+        i += charCount
+    }
+    return sb.toString()
+}
+
+/**
+ * 解析通知栏第二行左侧的节点展示文本，空白时回退为零表情运行状态文案。
+ */
+internal fun resolveNotificationNodeText(
+    selectedNode: String,
+    tunActive: Boolean,
+    mixedPort: Int,
+): String {
+    return sanitizeNotificationSingleLine(selectedNode).ifBlank {
+        if (tunActive) "虚拟网卡运行中" else "本地代理 :$mixedPort"
     }
 }

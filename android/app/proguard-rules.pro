@@ -23,6 +23,16 @@
 -keepclassmembers class com.mihomoturbo.phone.core.** {
     public synthetic <methods>;
 }
+-keepclassmembers class com.mihomoturbo.phone.update.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.mihomoturbo.phone.update.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep,includedescriptorclasses class com.mihomoturbo.phone.update.**$$serializer { *; }
+-keepclassmembers class com.mihomoturbo.phone.update.** {
+    public synthetic <methods>;
+}
 
 # 保留 Android 四大组件与 Application 入口
 -keep public class com.mihomoturbo.phone.MihomoApplication

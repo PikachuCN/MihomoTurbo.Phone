@@ -30,6 +30,9 @@ func TestMobileConfigDefaultsAndNormalization(t *testing.T) {
 	if cfg.Appearance != DefaultMobileAppearance() {
 		t.Fatalf("expected default appearance %+v, got %+v", DefaultMobileAppearance(), cfg.Appearance)
 	}
+	if cfg.UpdateServerURL != "" {
+		t.Fatalf("expected empty UpdateServerURL by default, got %q", cfg.UpdateServerURL)
+	}
 
 	dirty := MobileConfig{
 		Mode:            "GLOBAL",
@@ -40,6 +43,7 @@ func TestMobileConfigDefaultsAndNormalization(t *testing.T) {
 		MemoryLimitMB:   10,
 		ThemeMode:       "neon",
 		LogLevel:        "VERBOSE",
+		UpdateServerURL: "  https://updates.example.com/mihomoturbo  ",
 		SelectedNodes:   map[string]string{" 节点选择 ": " HK-01 ", "": "ignored"},
 	}
 	NormalizeMobileConfig(&dirty)
@@ -69,6 +73,9 @@ func TestMobileConfigDefaultsAndNormalization(t *testing.T) {
 	}
 	if dirty.SelectedNodes["节点选择"] != "HK-01" || len(dirty.SelectedNodes) != 1 {
 		t.Fatalf("unexpected SelectedNodes: %#v", dirty.SelectedNodes)
+	}
+	if dirty.UpdateServerURL != "https://updates.example.com/mihomoturbo" {
+		t.Fatalf("expected trimmed UpdateServerURL, got %q", dirty.UpdateServerURL)
 	}
 
 	dirty.MemoryLimitMB = 2048
@@ -240,6 +247,78 @@ func TestMobileAppearanceNormalizationAndCloning(t *testing.T) {
 	cloned.Appearance.CardRadiusDp = 20
 	if orig.Appearance.ActiveSkinID != "amber-mist" || orig.Appearance.CardRadiusDp != 16 {
 		t.Fatalf("mutating cloned Appearance affected original: %+v", orig.Appearance)
+	}
+}
+
+func TestMobileConfigUpdateServerURLPersistenceAndLegacyCompat(t *testing.T) {
+	// Default config must never embed a built-in update server URL and omits empty field in JSON
+	def := DefaultMobileConfig()
+	if def.UpdateServerURL != "" {
+		t.Fatalf("expected DefaultMobileConfig().UpdateServerURL to be empty, got %q", def.UpdateServerURL)
+	}
+	defJSON, err := json.Marshal(def)
+	if err != nil {
+		t.Fatalf("marshal default config: %v", err)
+	}
+	if strings.Contains(string(defJSON), `"updateServerUrl"`) {
+		t.Fatalf("expected empty updateServerUrl omitted from JSON, got: %s", string(defJSON))
+	}
+
+	// Whitespace-only URL normalizes cleanly to empty string
+	wsCfg := DefaultMobileConfig()
+	wsCfg.UpdateServerURL = " \t\r\n "
+	NormalizeMobileConfig(&wsCfg)
+	if wsCfg.UpdateServerURL != "" {
+		t.Fatalf("expected whitespace-only UpdateServerURL normalized to empty, got %q", wsCfg.UpdateServerURL)
+	}
+
+	// Configured URL trims whitespace, survives JSON round-trip and CloneMobileConfig
+	cfg := DefaultMobileConfig()
+	cfg.UpdateServerURL = "  https://dl.example.com/mihomoturbo/latest.json \n"
+	NormalizeMobileConfig(&cfg)
+	if cfg.UpdateServerURL != "https://dl.example.com/mihomoturbo/latest.json" {
+		t.Fatalf("unexpected normalized UpdateServerURL: %q", cfg.UpdateServerURL)
+	}
+
+	cloned := CloneMobileConfig(cfg)
+	if cloned.UpdateServerURL != cfg.UpdateServerURL {
+		t.Fatalf("expected CloneMobileConfig to preserve UpdateServerURL, got %q", cloned.UpdateServerURL)
+	}
+
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal configured MobileConfig: %v", err)
+	}
+	if !strings.Contains(string(raw), `"updateServerUrl":"https://dl.example.com/mihomoturbo/latest.json"`) {
+		t.Fatalf("expected updateServerUrl in JSON payload: %s", string(raw))
+	}
+
+	var decoded MobileConfig
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal configured MobileConfig: %v", err)
+	}
+	NormalizeMobileConfig(&decoded)
+	if decoded.UpdateServerURL != "https://dl.example.com/mihomoturbo/latest.json" {
+		t.Fatalf("round-trip mismatch for UpdateServerURL: got %q", decoded.UpdateServerURL)
+	}
+
+	// Explicitly clearing via empty JSON string overrides a previously set URL
+	if err := json.Unmarshal([]byte(`{"updateServerUrl":""}`), &decoded); err != nil {
+		t.Fatalf("unmarshal cleared updateServerUrl: %v", err)
+	}
+	NormalizeMobileConfig(&decoded)
+	if decoded.UpdateServerURL != "" {
+		t.Fatalf("expected explicit empty updateServerUrl to clear value, got %q", decoded.UpdateServerURL)
+	}
+
+	// Legacy config.json without updateServerUrl unmarshals cleanly with empty default
+	legacy := DefaultMobileConfig()
+	if err := json.Unmarshal([]byte(`{"mode":"rule","mixedPort":7890,"themeMode":"dark"}`), &legacy); err != nil {
+		t.Fatalf("unmarshal legacy config: %v", err)
+	}
+	NormalizeMobileConfig(&legacy)
+	if legacy.UpdateServerURL != "" {
+		t.Fatalf("expected legacy config without updateServerUrl to stay empty, got %q", legacy.UpdateServerURL)
 	}
 }
 

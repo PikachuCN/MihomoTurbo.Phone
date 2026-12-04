@@ -1,6 +1,7 @@
 package com.mihomoturbo.phone.data
 
 import android.content.Intent
+import com.mihomoturbo.phone.BuildConfig
 import com.mihomoturbo.phone.core.ClearLogsResult
 import com.mihomoturbo.phone.core.CloseAllConnectionsResult
 import com.mihomoturbo.phone.core.CloseConnectionResult
@@ -76,6 +77,20 @@ import com.mihomoturbo.phone.ui.theme.MIN_CARD_RADIUS_DP
 import com.mihomoturbo.phone.ui.theme.MIN_GLASS_TRANSPARENCY
 import com.mihomoturbo.phone.ui.theme.MIN_SCRIM_OPACITY
 import com.mihomoturbo.phone.ui.theme.MihomoSkins
+import com.mihomoturbo.phone.update.AppUpdateUiState
+import com.mihomoturbo.phone.update.HttpAppUpdateClient
+import com.mihomoturbo.phone.update.NoOpUpdateTokenRepository
+import com.mihomoturbo.phone.update.UpdateClient
+import com.mihomoturbo.phone.update.UpdateTokenAction
+import com.mihomoturbo.phone.update.UpdateTokenRepository
+import com.mihomoturbo.phone.update.computeFileSha256
+import com.mihomoturbo.phone.update.isNewerVersion
+import com.mihomoturbo.phone.update.isValidSha256Hex
+import com.mihomoturbo.phone.update.normalizeUpdateServerUrl
+import com.mihomoturbo.phone.update.resolveManifestUrl
+import com.mihomoturbo.phone.update.sanitizeApkFileName
+import com.mihomoturbo.phone.update.selectBestAssetForAbis
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -92,6 +107,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -160,6 +178,7 @@ data class AppUiState(
     val logs: List<ProxyLogEntry> = emptyList(),
     val geoStatus: GeoDBStatus = GeoDBStatus(),
     val diagnostics: DiagnosticsUiState = DiagnosticsUiState(),
+    val update: AppUpdateUiState = AppUpdateUiState(),
     val testingGroup: String? = null,
     val testingNodes: Set<String> = emptySet(),
     val probingVpnIds: Set<String> = emptySet(),
@@ -200,6 +219,15 @@ class AppStateHolder(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val callbackDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val appearanceCache: AppearanceSnapshotCache? = null,
+    private val updateClient: UpdateClient = HttpAppUpdateClient(),
+    private val updateTokenStore: UpdateTokenRepository = NoOpUpdateTokenRepository,
+    private val updateCacheDirProvider: () -> File = {
+        File(System.getProperty("java.io.tmpdir"), "mihomoturbo-updates")
+    },
+    private val appVersionCode: Int = BuildConfig.VERSION_CODE,
+    private val appVersionName: String = BuildConfig.VERSION_NAME,
+    private val supportedAbis: List<String> = listOf("arm64-v8a"),
+    private val nowIsoProvider: () -> String = { Instant.now().toString() },
 ) {
 
     private val _uiState = MutableStateFlow(createInitialUiState(appearanceCache))
@@ -209,10 +237,13 @@ class AppStateHolder(
     private val toastSeq = AtomicLong(0L)
     private val appearanceMutationSeq = AtomicLong(0L)
     private val diagRunSeq = AtomicLong(0L)
+    private val autoUpdateChecked = AtomicBoolean(false)
     private var appearancePersistJob: Job? = null
     private var exitRiskJob: Job? = null
     private var streamingJob: Job? = null
     private var siteMatrixJob: Job? = null
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
 
     init {
         observeCoreEvents()
@@ -265,6 +296,7 @@ class AppStateHolder(
                     val normalizedConfig = res.config.copy(
                         appearance = MihomoSkins.normalize(res.config.appearance),
                     )
+                    val hasUpdateToken = runCatching { updateTokenStore.hasToken() }.getOrDefault(false)
                     var syncedConfig = normalizedConfig
                     _uiState.update { state ->
                         val effectiveConfig = if (appearanceMutationSeq.get() > 0L) {
@@ -283,11 +315,17 @@ class AppStateHolder(
                             config = effectiveConfig,
                             geoStatus = res.geoStatus,
                             totalNodeCount = res.nodeCount,
+                            update = state.update.copy(hasToken = hasUpdateToken),
                         )
                     }
                     appearanceCache?.save(syncedConfig.themeMode, syncedConfig.appearance)
                     refreshInitialSnapshotsLocked()
                     serviceController.syncTile()
+                    if (autoUpdateChecked.compareAndSet(false, true) && syncedConfig.updateServerUrl.isNotBlank()) {
+                        updateCheckJob = scope.launch {
+                            checkForUpdatesInternal(silent = true)
+                        }
+                    }
                     true
                 },
                 onFailure = { err ->
@@ -2287,6 +2325,454 @@ class AppStateHolder(
     }
 
     // =========================================================================
+    // 在线升级（必须显式配置服务器地址，未配置绝不发起网络请求）
+    // =========================================================================
+
+    /**
+     * 保存在线升级服务器地址与可选访问令牌（Android Keystore AES-256-GCM 密文存储）。
+     * 保存过程仅更新配置与密文令牌，绝不重启或打断运行中的代理/VPN 隧道。
+     */
+    fun saveUpdateServerConfig(
+        serverUrl: String,
+        tokenAction: UpdateTokenAction = UpdateTokenAction.Keep,
+        onResult: ((Result<String>) -> Unit)? = null,
+    ) {
+        scope.launch {
+            val normalizedUrl = normalizeUpdateServerUrl(serverUrl).getOrElse { err ->
+                val msg = err.message ?: "升级服务器地址格式无效"
+                showToast(msg, isError = true)
+                val fail = Result.failure<String>(err)
+                onResult?.let { cb -> withContext(callbackDispatcher) { cb(fail) } }
+                return@launch
+            }
+
+            if (!ensureInitialized()) {
+                val fail = Result.failure<String>(
+                    CoreRpcException(_uiState.value.initError ?: "代理内核尚未初始化"),
+                )
+                onResult?.let { cb -> withContext(callbackDispatcher) { cb(fail) } }
+                return@launch
+            }
+
+            val seqBeforeSave = appearanceMutationSeq.get()
+            val prevConfig = _uiState.value.config
+            val prevUrl = prevConfig.updateServerUrl.trim()
+            val nextConfig = prevConfig.copy(updateServerUrl = normalizedUrl)
+
+            val saveRes = gateway.call<MobileConfig, MobileConfig>(RpcMethods.SAVE_CONFIG, nextConfig)
+            val savedConfig = saveRes.getOrElse { err ->
+                val msg = err.message ?: "保存升级服务器配置失败"
+                showToast(msg, isError = true)
+                val fail = Result.failure<String>(err)
+                onResult?.let { cb -> withContext(callbackDispatcher) { cb(fail) } }
+                return@launch
+            }
+
+            val tokenResult = when (tokenAction) {
+                UpdateTokenAction.Keep -> Result.success(Unit)
+                is UpdateTokenAction.Replace -> updateTokenStore.saveToken(tokenAction.token)
+                UpdateTokenAction.Clear -> updateTokenStore.clearToken()
+            }
+            if (tokenResult.isFailure) {
+                val err = tokenResult.exceptionOrNull() ?: IllegalStateException("保存访问令牌失败")
+                val msg = err.message ?: "保存访问令牌失败"
+                showToast(msg, isError = true)
+                val fail = Result.failure<String>(err)
+                onResult?.let { cb -> withContext(callbackDispatcher) { cb(fail) } }
+                return@launch
+            }
+
+            val hasTokenNow = runCatching { updateTokenStore.hasToken() }.getOrDefault(false)
+            val normalizedSaved = savedConfig.copy(
+                appearance = MihomoSkins.normalize(savedConfig.appearance),
+                updateServerUrl = normalizedUrl,
+            )
+
+            if (normalizedUrl.isEmpty() || normalizedUrl != prevUrl) {
+                updateCheckJob?.cancel()
+                updateCheckJob = null
+                updateDownloadJob?.cancel()
+                updateDownloadJob = null
+            }
+            if (normalizedUrl.isEmpty()) {
+                runCatching {
+                    HttpAppUpdateClient.cleanupStaleFiles(
+                        File(updateCacheDirProvider(), HttpAppUpdateClient.UPDATES_SUBDIR),
+                    )
+                }
+            }
+
+            _uiState.update { state ->
+                val mergedConfig = if (appearanceMutationSeq.get() != seqBeforeSave) {
+                    normalizedSaved.copy(appearance = state.config.appearance)
+                } else {
+                    normalizedSaved
+                }
+                val nextUpdateState = when {
+                    normalizedUrl.isEmpty() -> AppUpdateUiState(hasToken = hasTokenNow)
+                    normalizedUrl != prevUrl -> AppUpdateUiState(
+                        hasToken = hasTokenNow,
+                        statusMessage = "已保存升级服务器配置",
+                    )
+                    else -> state.update.copy(
+                        hasToken = hasTokenNow,
+                        errorMessage = null,
+                        statusMessage = "已保存升级服务器配置",
+                    )
+                }
+                state.copy(
+                    config = mergedConfig,
+                    update = nextUpdateState,
+                )
+            }
+
+            showToast(if (normalizedUrl.isEmpty()) "已清空在线升级服务器配置" else "已保存在线升级服务器配置")
+            onResult?.let { cb -> withContext(callbackDispatcher) { cb(Result.success(normalizedUrl)) } }
+        }
+    }
+
+    /**
+     * 检查在线升级清单。
+     * - 未配置升级服务器地址时：静默模式直接跳过，手动模式仅本地提示，绝不发起任何网络请求；
+     * - 已配置时：直连优先，代理运行中若直连遇传输层异常自动回退本地混合代理重试一次。
+     */
+    fun checkForUpdates(silent: Boolean = false) {
+        updateCheckJob = scope.launch {
+            checkForUpdatesInternal(silent = silent)
+        }
+    }
+
+    private suspend fun checkForUpdatesInternal(silent: Boolean) {
+        if (!ensureInitialized()) return
+        val currentUpdate = _uiState.value.update
+        if (currentUpdate.checking) return
+        if (currentUpdate.downloading) {
+            if (!silent) {
+                showToast("正在下载更新安装包，请稍候")
+            }
+            return
+        }
+
+        val serverUrl = _uiState.value.config.updateServerUrl.trim()
+        if (serverUrl.isEmpty()) {
+            _uiState.update { state ->
+                state.copy(
+                    update = state.update.copy(
+                        checking = false,
+                        hasUpdate = false,
+                        manifest = null,
+                        matchedAsset = null,
+                        resolvedManifestUrl = "",
+                        downloadedApkPath = null,
+                        statusMessage = null,
+                        errorMessage = if (silent) null else "请先配置在线升级服务器地址",
+                    ),
+                )
+            }
+            if (!silent) {
+                showToast("请先配置在线升级服务器地址", isError = true)
+            }
+            return
+        }
+
+        _uiState.update { state ->
+            state.copy(
+                update = state.update.copy(
+                    checking = true,
+                    errorMessage = if (silent) state.update.errorMessage else null,
+                    statusMessage = if (silent) state.update.statusMessage else "正在检查更新...",
+                ),
+            )
+        }
+
+        val token = runCatching { updateTokenStore.readToken() }.getOrNull()
+        val localProxyPort = resolveRunningLocalProxyPort()
+        val result = updateClient.fetchManifest(
+            serverUrl = serverUrl,
+            token = token,
+            localProxyPort = localProxyPort,
+        )
+
+        result.fold(
+            onSuccess = { fetched ->
+                val manifest = fetched.manifest
+                val remoteVersion = manifest.version.trim()
+                    .ifEmpty { manifest.tag.trim().removePrefix("v").removePrefix("V") }
+                val newer = isNewerVersion(
+                    remoteVersionCode = manifest.versionCode,
+                    remoteVersion = remoteVersion,
+                    currentVersionCode = appVersionCode,
+                    currentVersion = appVersionName,
+                )
+                val matchedAsset = selectBestAssetForAbis(manifest.assets, supportedAbis)
+                val hasInstallableUpdate = newer && matchedAsset != null
+                val cachedApkPath = if (newer && matchedAsset != null) {
+                    findVerifiedCachedApk(matchedAsset, remoteVersion)?.absolutePath
+                } else {
+                    null
+                }
+                val abiMissingError = if (newer && matchedAsset == null) {
+                    val primaryAbi = supportedAbis.firstOrNull()?.ifBlank { "未知架构" } ?: "未知架构"
+                    "发现新版本 v$remoteVersion，但未提供适配当前设备架构（$primaryAbi）的安装包"
+                } else {
+                    null
+                }
+                val statusMsg = when {
+                    abiMissingError != null -> null
+                    hasInstallableUpdate && cachedApkPath != null -> "新版本 v$remoteVersion 已下载并校验就绪"
+                    hasInstallableUpdate -> "发现新版本 v$remoteVersion"
+                    else -> "当前已是最新版本（v$appVersionName）"
+                }
+
+                var applied = false
+                _uiState.update { state ->
+                    if (state.config.updateServerUrl.trim() != serverUrl) {
+                        return@update state.copy(update = state.update.copy(checking = false))
+                    }
+                    applied = true
+                    state.copy(
+                        update = state.update.copy(
+                            checking = false,
+                            manifest = manifest,
+                            matchedAsset = matchedAsset,
+                            resolvedManifestUrl = fetched.manifestUrl,
+                            hasUpdate = hasInstallableUpdate,
+                            downloadedApkPath = cachedApkPath,
+                            viaProxy = fetched.viaProxy,
+                            lastCheckedAt = nowIsoProvider(),
+                            statusMessage = statusMsg,
+                            errorMessage = abiMissingError,
+                        ),
+                    )
+                }
+
+                if (applied && !silent) {
+                    when {
+                        abiMissingError != null -> showToast(abiMissingError, isError = true)
+                        hasInstallableUpdate -> showToast("发现新版本 v$remoteVersion")
+                        else -> showToast("当前已是最新版本")
+                    }
+                }
+            },
+            onFailure = { err ->
+                if (err is CancellationException) throw err
+                val msg = err.message?.trim().orEmpty().ifEmpty { "检查更新失败" }
+                _uiState.update { state ->
+                    state.copy(
+                        update = state.update.copy(
+                            checking = false,
+                            statusMessage = if (silent) state.update.statusMessage else null,
+                            errorMessage = if (silent) state.update.errorMessage else msg,
+                        ),
+                    )
+                }
+                if (!silent) {
+                    showToast(msg, isError = true)
+                }
+            },
+        )
+    }
+
+    /**
+     * 下载当前已发现的新版本 APK，执行流式 SHA-256 强校验，完成后通过 [onReadyToInstall] 回调拉起系统安装器。
+     */
+    fun downloadAvailableUpdate(onReadyToInstall: ((File) -> Unit)? = null) {
+        val currentState = _uiState.value
+        val update = currentState.update
+        if (update.downloading) return
+
+        val serverUrl = currentState.config.updateServerUrl.trim()
+        if (serverUrl.isEmpty()) {
+            showToast("请先配置在线升级服务器地址", isError = true)
+            return
+        }
+        val manifest = update.manifest
+        val asset = update.matchedAsset
+        if (manifest == null || asset == null || !update.hasUpdate) {
+            showToast("当前没有可下载的新版本", isError = true)
+            return
+        }
+
+        val remoteVersion = manifest.version.trim()
+            .ifEmpty { manifest.tag.trim().removePrefix("v").removePrefix("V") }
+
+        updateDownloadJob = scope.launch {
+            // 若已有完整且通过 SHA-256 校验的缓存包，直接回调安装
+            val existingVerified = findVerifiedCachedApk(asset, remoteVersion)
+            if (existingVerified != null) {
+                val len = existingVerified.length()
+                _uiState.update { state ->
+                    state.copy(
+                        update = state.update.copy(
+                            downloading = false,
+                            downloadProgress = 1f,
+                            downloadedBytes = len,
+                            totalBytes = len,
+                            downloadedApkPath = existingVerified.absolutePath,
+                            errorMessage = null,
+                            statusMessage = "已复用本地校验通过的安装包",
+                        ),
+                    )
+                }
+                onReadyToInstall?.let { cb -> withContext(callbackDispatcher) { cb(existingVerified) } }
+                return@launch
+            }
+
+            _uiState.update { state ->
+                state.copy(
+                    update = state.update.copy(
+                        downloading = true,
+                        downloadProgress = 0f,
+                        downloadedBytes = 0L,
+                        totalBytes = asset.sizeBytes.coerceAtLeast(0L),
+                        errorMessage = null,
+                        statusMessage = "正在下载安装包...",
+                    ),
+                )
+            }
+
+            val manifestUrl = update.resolvedManifestUrl.ifBlank { resolveManifestUrl(serverUrl) }
+            val token = runCatching { updateTokenStore.readToken() }.getOrNull()
+            val localProxyPort = resolveRunningLocalProxyPort()
+            val cacheDir = updateCacheDirProvider()
+
+            try {
+                val dlResult = updateClient.downloadApk(
+                    manifestUrl = manifestUrl,
+                    asset = asset,
+                    version = remoteVersion,
+                    token = token,
+                    localProxyPort = localProxyPort,
+                    cacheDir = cacheDir,
+                    onProgress = { downloaded, total ->
+                        val effectiveTotal = total.coerceAtLeast(asset.sizeBytes.coerceAtLeast(0L))
+                        val progress = if (effectiveTotal > 0L) {
+                            (downloaded.toFloat() / effectiveTotal.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
+                        _uiState.update { state ->
+                            if (!state.update.downloading) return@update state
+                            state.copy(
+                                update = state.update.copy(
+                                    downloadedBytes = downloaded,
+                                    totalBytes = effectiveTotal,
+                                    downloadProgress = progress,
+                                ),
+                            )
+                        }
+                    },
+                )
+
+                dlResult.fold(
+                    onSuccess = { downloaded ->
+                        _uiState.update { state ->
+                            state.copy(
+                                update = state.update.copy(
+                                    downloading = false,
+                                    downloadProgress = 1f,
+                                    downloadedBytes = downloaded.sizeBytes,
+                                    totalBytes = downloaded.sizeBytes,
+                                    downloadedApkPath = downloaded.file.absolutePath,
+                                    viaProxy = downloaded.viaProxy,
+                                    errorMessage = null,
+                                    statusMessage = if (downloaded.reusedCache) {
+                                        "已复用本地校验通过的安装包"
+                                    } else {
+                                        "安装包下载并校验完成"
+                                    },
+                                ),
+                            )
+                        }
+                        showToast(
+                            if (downloaded.reusedCache) {
+                                "安装包已就绪，正在拉起安装器"
+                            } else {
+                                "下载并校验完成，正在拉起安装器"
+                            },
+                        )
+                        onReadyToInstall?.let { cb ->
+                            withContext(callbackDispatcher) { cb(downloaded.file) }
+                        }
+                    },
+                    onFailure = { err ->
+                        if (err is CancellationException) throw err
+                        val msg = err.message?.trim().orEmpty().ifEmpty { "下载安装包失败" }
+                        _uiState.update { state ->
+                            state.copy(
+                                update = state.update.copy(
+                                    downloading = false,
+                                    downloadProgress = 0f,
+                                    errorMessage = msg,
+                                    statusMessage = null,
+                                ),
+                            )
+                        }
+                        showToast(msg, isError = true)
+                    },
+                )
+            } catch (ce: CancellationException) {
+                _uiState.update { state ->
+                    state.copy(
+                        update = state.update.copy(
+                            downloading = false,
+                            downloadProgress = 0f,
+                            downloadedBytes = 0L,
+                            statusMessage = "已取消下载",
+                        ),
+                    )
+                }
+                throw ce
+            } finally {
+                updateDownloadJob = null
+            }
+        }
+    }
+
+    /**
+     * 取消正在进行的更新安装包下载任务，并由下载客户端清理未完成的 `.part` 文件。
+     */
+    fun cancelUpdateDownload() {
+        val hadActive = updateDownloadJob != null || _uiState.value.update.downloading
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        if (hadActive) {
+            _uiState.update { state ->
+                state.copy(
+                    update = state.update.copy(
+                        downloading = false,
+                        downloadProgress = 0f,
+                        downloadedBytes = 0L,
+                        statusMessage = "已取消下载",
+                    ),
+                )
+            }
+            showToast("已取消更新下载")
+        }
+    }
+
+    private fun resolveRunningLocalProxyPort(): Int? {
+        val state = _uiState.value
+        if (!state.status.running) return null
+        return state.status.mixedPort.takeIf { it in 1..65535 }
+            ?: state.config.mixedPort.takeIf { it in 1..65535 }
+    }
+
+    private fun findVerifiedCachedApk(
+        asset: com.mihomoturbo.phone.update.UpdateAsset,
+        version: String,
+    ): File? {
+        val expectedSha = asset.sha256.trim()
+        if (!isValidSha256Hex(expectedSha)) return null
+        val updatesDir = File(updateCacheDirProvider(), HttpAppUpdateClient.UPDATES_SUBDIR)
+        val candidate = File(updatesDir, sanitizeApkFileName(asset, version))
+        if (!candidate.isFile || candidate.length() <= 0L) return null
+        if (asset.sizeBytes > 0L && candidate.length() != asset.sizeBytes) return null
+        val actualSha = runCatching { computeFileSha256(candidate) }.getOrNull() ?: return null
+        return if (actualSha.equals(expectedSha, ignoreCase = true)) candidate else null
+    }
+
+    // =========================================================================
     // 异步事件消费与内部更新辅助
     // =========================================================================
 
@@ -2612,6 +3098,7 @@ class AppStateHolder(
             return prev.copy(
                 themeMode = next.themeMode,
                 appearance = next.appearance,
+                updateServerUrl = next.updateServerUrl,
             ) == next
         }
 

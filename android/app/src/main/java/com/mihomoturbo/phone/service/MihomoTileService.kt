@@ -113,11 +113,14 @@ class MihomoTileService : TileService() {
         val tile = qsTile ?: return
         val status = state.status
         val label = getString(R.string.tile_label)
-        val subtitleText = when {
-            status.starting && !status.running -> getString(R.string.tile_subtitle_connecting)
-            status.running -> status.selectedNode.ifBlank { getString(R.string.tile_subtitle_running) }
-            else -> getString(R.string.tile_subtitle_stopped)
-        }
+        val subtitleText = resolveTileSubtitle(
+            selectedNode = status.selectedNode,
+            running = status.running,
+            starting = status.starting,
+            connectingLabel = getString(R.string.tile_subtitle_connecting),
+            runningFallbackLabel = getString(R.string.tile_subtitle_running),
+            stoppedLabel = getString(R.string.tile_subtitle_stopped),
+        )
 
         tile.label = label
         tile.icon = Icon.createWithResource(this, R.drawable.ic_tile_shield)
@@ -146,4 +149,20 @@ class MihomoTileService : TileService() {
             }
         }
     }
+}
+
+/**
+ * 解析快捷磁贴副标题，并对运行中节点名执行单行与零国旗清洗。
+ */
+internal fun resolveTileSubtitle(
+    selectedNode: String,
+    running: Boolean,
+    starting: Boolean,
+    connectingLabel: String,
+    runningFallbackLabel: String,
+    stoppedLabel: String,
+): String = when {
+    starting && !running -> connectingLabel
+    running -> sanitizeNotificationSingleLine(selectedNode).ifBlank { runningFallbackLabel }
+    else -> stoppedLabel
 }

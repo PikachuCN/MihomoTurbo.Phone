@@ -68,6 +68,15 @@ import com.mihomoturbo.phone.ui.theme.SKIN_ID_EMERALD
 import com.mihomoturbo.phone.ui.theme.SURFACE_MATERIAL_GLASS
 import com.mihomoturbo.phone.ui.theme.SURFACE_MATERIAL_MICA
 import com.mihomoturbo.phone.ui.theme.SURFACE_MATERIAL_SOLID
+import com.mihomoturbo.phone.update.ApkDownloadResult
+import com.mihomoturbo.phone.update.HttpAppUpdateClient
+import com.mihomoturbo.phone.update.ManifestFetchResult
+import com.mihomoturbo.phone.update.UpdateAsset
+import com.mihomoturbo.phone.update.UpdateClient
+import com.mihomoturbo.phone.update.UpdateManifest
+import com.mihomoturbo.phone.update.UpdateTokenAction
+import com.mihomoturbo.phone.update.UpdateTokenRepository
+import com.mihomoturbo.phone.update.bytesToLowerHex
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -86,10 +95,17 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.security.MessageDigest
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AppStateHolderTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     @Test
     fun initialize_loadsInitialSnapshotsAndZeroesMasterKey() = runTest {
@@ -714,11 +730,160 @@ class AppStateHolderTest {
         assertEquals("当前处于直连模式", afterActiveDirectRetest.routeNote)
     }
 
+    @Test
+    fun update_unconfiguredServerNeverRequestsAndConfiguredColdStartChecksOnce() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val gateway = FakeCoreGateway()
+        val controller = FakeServiceController()
+        val updateClient = FakeUpdateClient()
+        val tokenStore = InMemoryUpdateTokenRepository()
+        val cacheDir = tempFolder.newFolder("update_unconfigured")
+
+        // 1. 默认未配置升级服务器：冷启动与手动检查均绝不发起网络请求
+        val unconfiguredHolder = createHolder(
+            gateway = gateway,
+            controller = controller,
+            dispatcher = dispatcher,
+            updateClient = updateClient,
+            updateTokenStore = tokenStore,
+            updateCacheDir = cacheDir,
+        )
+        unconfiguredHolder.ensureInitialized()
+        advanceUntilIdle()
+        assertEquals(0, updateClient.fetchCount)
+        assertFalse(unconfiguredHolder.uiState.value.update.hasUpdate)
+
+        unconfiguredHolder.checkForUpdates(silent = false)
+        advanceUntilIdle()
+        assertEquals(0, updateClient.fetchCount)
+        assertTrue(unconfiguredHolder.uiState.value.update.errorMessage?.contains("请先配置") == true)
+        assertTrue(unconfiguredHolder.uiState.value.toastEvent?.isError == true)
+
+        // 2. 已配置升级服务器：首次 ensureInitialized 成功后静默检查一次且单进程仅自动触发一次
+        val configuredGateway = FakeCoreGateway().apply {
+            config = MobileConfig(updateServerUrl = "https://updates.example.com/mihomoturbo")
+        }
+        val configuredClient = FakeUpdateClient()
+        tokenStore.saveToken("startup-secret-token")
+
+        val configuredHolder = createHolder(
+            gateway = configuredGateway,
+            controller = controller,
+            dispatcher = dispatcher,
+            updateClient = configuredClient,
+            updateTokenStore = tokenStore,
+            updateCacheDir = cacheDir,
+            appVersionCode = 1001000,
+            appVersionName = "1.1.0",
+        )
+        configuredHolder.ensureInitialized()
+        advanceUntilIdle()
+
+        assertEquals(1, configuredClient.fetchCount)
+        assertEquals("https://updates.example.com/mihomoturbo", configuredClient.lastServerUrl)
+        assertEquals("startup-secret-token", configuredClient.lastToken)
+        assertTrue(configuredHolder.uiState.value.update.hasToken)
+        assertTrue(configuredHolder.uiState.value.update.hasUpdate)
+        assertEquals("1.2.0", configuredHolder.uiState.value.update.manifest?.version)
+        assertEquals("arm64-v8a", configuredHolder.uiState.value.update.matchedAsset?.abi)
+
+        // 再次调用 ensureInitialized 不重复静默检查
+        configuredHolder.ensureInitialized()
+        advanceUntilIdle()
+        assertEquals(1, configuredClient.fetchCount)
+    }
+
+    @Test
+    fun update_saveConfigDoesNotInterruptProxyAndDownloadCancelClearFlowWorks() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val gateway = FakeCoreGateway()
+        val controller = FakeServiceController()
+        val updateClient = FakeUpdateClient()
+        val tokenStore = InMemoryUpdateTokenRepository()
+        val cacheDir = tempFolder.newFolder("update_flow")
+
+        val holder = createHolder(
+            gateway = gateway,
+            controller = controller,
+            dispatcher = dispatcher,
+            updateClient = updateClient,
+            updateTokenStore = tokenStore,
+            updateCacheDir = cacheDir,
+            appVersionCode = 1001000,
+            appVersionName = "1.1.0",
+        )
+        holder.ensureInitialized()
+        holder.startCoreFromService(tunFd = 18)
+        advanceUntilIdle()
+
+        val reloadBefore = controller.reloadCount
+        val statusBefore = gateway.getStatusCallCount
+
+        // 保存服务器地址与访问令牌：绝不重启或打断运行中的代理/VPN
+        var saveRes: Result<String>? = null
+        holder.saveUpdateServerConfig(
+            serverUrl = "HTTPS://Updates.Example.COM/r2/",
+            tokenAction = UpdateTokenAction.Replace("bearer-xyz"),
+        ) { saveRes = it }
+        advanceUntilIdle()
+
+        assertTrue(saveRes?.isSuccess == true)
+        assertEquals("https://updates.example.com/r2", holder.uiState.value.config.updateServerUrl)
+        assertTrue(holder.uiState.value.update.hasToken)
+        assertEquals("bearer-xyz", tokenStore.readToken())
+        assertEquals(reloadBefore, controller.reloadCount)
+        assertEquals(statusBefore, gateway.getStatusCallCount)
+        assertTrue(holder.uiState.value.status.running)
+
+        // 运行中检查更新会自动传入本地混合代理端口供直连失败回退
+        holder.checkForUpdates(silent = false)
+        advanceUntilIdle()
+        assertEquals(7890, updateClient.lastLocalProxyPort)
+        assertTrue(holder.uiState.value.update.hasUpdate)
+
+        // 挂起下载后测试取消下载
+        val downloadGate = CompletableDeferred<Unit>()
+        updateClient.downloadGate = downloadGate
+        holder.downloadAvailableUpdate()
+        runCurrent()
+        assertTrue(holder.uiState.value.update.downloading)
+
+        holder.cancelUpdateDownload()
+        advanceUntilIdle()
+        assertFalse(holder.uiState.value.update.downloading)
+        assertEquals("已取消下载", holder.uiState.value.update.statusMessage)
+
+        // 恢复正常下载并验证回调与本地缓存落盘
+        updateClient.downloadGate = null
+        var readyApkFile: File? = null
+        holder.downloadAvailableUpdate { readyApkFile = it }
+        advanceUntilIdle()
+
+        assertNotNull(readyApkFile)
+        assertTrue(readyApkFile!!.isFile)
+        assertEquals(readyApkFile!!.absolutePath, holder.uiState.value.update.downloadedApkPath)
+        assertEquals(1f, holder.uiState.value.update.downloadProgress, 0.001f)
+
+        // 清空服务器配置后同步重置更新状态、清除令牌并清理 updates/ 缓存
+        holder.saveUpdateServerConfig(serverUrl = "", tokenAction = UpdateTokenAction.Clear)
+        advanceUntilIdle()
+        assertEquals("", holder.uiState.value.config.updateServerUrl)
+        assertFalse(holder.uiState.value.update.hasToken)
+        assertFalse(holder.uiState.value.update.hasUpdate)
+        assertNull(holder.uiState.value.update.manifest)
+        assertFalse("清空服务器配置时应同步清理本地缓存 APK", readyApkFile!!.exists())
+    }
+
     private fun createHolder(
         gateway: FakeCoreGateway,
         controller: FakeServiceController,
         dispatcher: kotlinx.coroutines.CoroutineDispatcher,
         appearanceCache: AppearanceSnapshotCache? = null,
+        updateClient: UpdateClient = FakeUpdateClient(),
+        updateTokenStore: UpdateTokenRepository = InMemoryUpdateTokenRepository(),
+        updateCacheDir: File = File(System.getProperty("java.io.tmpdir"), "mihomo-test-updates"),
+        appVersionCode: Int = 1001000,
+        appVersionName: String = "1.1.0",
     ): AppStateHolder {
         return AppStateHolder(
             gateway = gateway,
@@ -729,7 +894,108 @@ class AppStateHolderTest {
             scope = TestScope(dispatcher),
             callbackDispatcher = dispatcher,
             appearanceCache = appearanceCache,
+            updateClient = updateClient,
+            updateTokenStore = updateTokenStore,
+            updateCacheDirProvider = { updateCacheDir },
+            appVersionCode = appVersionCode,
+            appVersionName = appVersionName,
+            supportedAbis = listOf("arm64-v8a"),
+            nowIsoProvider = { "2026-12-04T08:00:00Z" },
         )
+    }
+
+    private class InMemoryUpdateTokenRepository : UpdateTokenRepository {
+        private var stored: String? = null
+
+        override fun hasToken(): Boolean = !stored.isNullOrBlank()
+
+        override fun readToken(): String? = stored
+
+        override fun saveToken(token: String): Result<Unit> {
+            stored = token.trim().ifEmpty { null }
+            return Result.success(Unit)
+        }
+
+        override fun clearToken(): Result<Unit> {
+            stored = null
+            return Result.success(Unit)
+        }
+    }
+
+    private class FakeUpdateClient : UpdateClient {
+        var fetchCount: Int = 0
+        var lastServerUrl: String? = null
+        var lastToken: String? = null
+        var lastLocalProxyPort: Int? = null
+        var downloadGate: CompletableDeferred<Unit>? = null
+
+        private val sampleApkBytes = "fake-verified-apk-bytes-1.2.0".toByteArray()
+        private val sampleSha256 = bytesToLowerHex(
+            MessageDigest.getInstance("SHA-256").digest(sampleApkBytes),
+        )
+
+        override suspend fun fetchManifest(
+            serverUrl: String,
+            token: String?,
+            localProxyPort: Int?,
+        ): Result<ManifestFetchResult> {
+            fetchCount++
+            lastServerUrl = serverUrl
+            lastToken = token
+            lastLocalProxyPort = localProxyPort
+            val manifest = UpdateManifest(
+                schemaVersion = 1,
+                appId = "com.mihomoturbo.phone",
+                version = "1.2.0",
+                tag = "v1.2.0",
+                versionCode = 1002000,
+                publishedAt = "2026-12-04T07:00:00Z",
+                signingMode = "release",
+                notes = "修复问题并优化体验",
+                assets = listOf(
+                    UpdateAsset(
+                        abi = "arm64-v8a",
+                        fileName = "MihomoTurbo-v1.2.0-arm64-v8a.apk",
+                        path = "releases/v1.2.0/MihomoTurbo-v1.2.0-arm64-v8a.apk",
+                        sizeBytes = sampleApkBytes.size.toLong(),
+                        sha256 = sampleSha256,
+                    ),
+                ),
+            )
+            return Result.success(
+                ManifestFetchResult(
+                    manifest = manifest,
+                    manifestUrl = "$serverUrl/latest.json",
+                    viaProxy = false,
+                ),
+            )
+        }
+
+        override suspend fun downloadApk(
+            manifestUrl: String,
+            asset: UpdateAsset,
+            version: String,
+            token: String?,
+            localProxyPort: Int?,
+            cacheDir: File,
+            onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+        ): Result<ApkDownloadResult> {
+            onProgress(sampleApkBytes.size.toLong() / 2L, sampleApkBytes.size.toLong())
+            downloadGate?.await()
+            val dir = File(cacheDir, HttpAppUpdateClient.UPDATES_SUBDIR).apply { mkdirs() }
+            val outFile = File(dir, asset.fileName.ifBlank { "update.apk" })
+            outFile.writeBytes(sampleApkBytes)
+            onProgress(sampleApkBytes.size.toLong(), sampleApkBytes.size.toLong())
+            return Result.success(
+                ApkDownloadResult(
+                    file = outFile,
+                    sha256 = sampleSha256,
+                    sizeBytes = sampleApkBytes.size.toLong(),
+                    reusedCache = false,
+                    viaProxy = false,
+                ),
+            )
+        }
     }
 
     private class FakeAppearanceSnapshotCache(

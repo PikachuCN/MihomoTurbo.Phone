@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 仅授权系统安装器访问应用缓存目录下的在线升级安装包子目录 -->
+    <cache-path
+        name="apk_updates"
+        path="updates/" />
+</paths>

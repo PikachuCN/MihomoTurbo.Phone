@@ -557,4 +557,23 @@ object MihomoIcons {
             "M 17 2 L 12 7 L 7 2",
         )
     }
+
+    val Download: ImageVector by lazy {
+        strokeIcon(
+            "Download",
+            "M 21 15 V 19 A 2 2 0 0 1 19 21 H 5 A 2 2 0 0 1 3 19 V 15",
+            "M 7 10 L 12 15 L 17 10",
+            "M 12 15 V 3",
+        )
+    }
+
+    val Server: ImageVector by lazy {
+        strokeIcon(
+            "Server",
+            roundedRectPath(2f, 2f, 20f, 8f, 2f),
+            roundedRectPath(2f, 14f, 20f, 8f, 2f),
+            "M 6 6 H 6.01",
+            "M 6 18 H 6.01",
+        )
+    }
 }

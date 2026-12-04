@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
+import android.os.Build
 import com.mihomoturbo.phone.core.CoreBridge
 import com.mihomoturbo.phone.core.VaultKeyManager
 import com.mihomoturbo.phone.data.AppStateHolder
@@ -11,6 +12,8 @@ import com.mihomoturbo.phone.data.CoreServiceController
 import com.mihomoturbo.phone.data.SharedPrefsAppearanceCache
 import com.mihomoturbo.phone.service.MihomoTileService
 import com.mihomoturbo.phone.service.MihomoVpnService
+import com.mihomoturbo.phone.update.HttpAppUpdateClient
+import com.mihomoturbo.phone.update.KeystoreUpdateTokenStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -63,6 +66,12 @@ class MihomoApplication : Application() {
             serviceController = AndroidCoreServiceController(this),
             scope = appScope,
             appearanceCache = SharedPrefsAppearanceCache(this),
+            updateClient = HttpAppUpdateClient(),
+            updateTokenStore = KeystoreUpdateTokenStore(this),
+            updateCacheDirProvider = { cacheDir },
+            appVersionCode = BuildConfig.VERSION_CODE,
+            appVersionName = BuildConfig.VERSION_NAME,
+            supportedAbis = Build.SUPPORTED_ABIS.toList(),
         )
 
         // 后台异步启动核心初始化与快照加载，不阻塞主线程冷启动

@@ -224,6 +224,7 @@ data class MobileConfig(
     @SerialName("themeMode") val themeMode: String = "system",
     @SerialName("appearance") val appearance: MobileAppearanceConfig = MobileAppearanceConfig(),
     @SerialName("selectedNodes") val selectedNodes: Map<String, String> = emptyMap(),
+    @SerialName("updateServerUrl") val updateServerUrl: String = "",
 )
 
 @Serializable

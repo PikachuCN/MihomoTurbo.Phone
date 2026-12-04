@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -58,6 +59,7 @@ import com.mihomoturbo.phone.ui.components.MihomoBadge
 import com.mihomoturbo.phone.ui.components.MihomoButton
 import com.mihomoturbo.phone.ui.components.MihomoButtonVariant
 import com.mihomoturbo.phone.ui.components.MihomoHairlineDivider
+import com.mihomoturbo.phone.ui.components.MihomoInlineBanner
 import com.mihomoturbo.phone.ui.components.MihomoSectionHeader
 import com.mihomoturbo.phone.ui.components.MihomoSegmentedControl
 import com.mihomoturbo.phone.ui.components.MihomoSettingRow
@@ -74,6 +76,9 @@ import com.mihomoturbo.phone.ui.theme.DEFAULT_SKIN_ID
 import com.mihomoturbo.phone.ui.theme.MihomoSkins
 import com.mihomoturbo.phone.ui.theme.MihomoTextStyles
 import com.mihomoturbo.phone.ui.theme.MihomoTheme
+import com.mihomoturbo.phone.update.AppUpdateUiState
+import com.mihomoturbo.phone.update.UpdateTokenAction
+import com.mihomoturbo.phone.update.normalizeUpdateServerUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -131,6 +136,7 @@ fun SettingsScreen(
     uiState: AppUiState,
     stateHolder: AppStateHolder,
     onRequestVpnPermission: (intent: Intent, isReload: Boolean) -> Unit,
+    onInstallUpdateApk: (File) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -146,6 +152,11 @@ fun SettingsScreen(
     var showPortDialog by remember { mutableStateOf(false) }
     var portDraft by remember { mutableStateOf(config.mixedPort.toString()) }
     var portError by remember { mutableStateOf<String?>(null) }
+    var showUpdateServerDialog by remember { mutableStateOf(false) }
+    var updateServerUrlDraft by remember { mutableStateOf(config.updateServerUrl) }
+    var updateServerUrlError by remember { mutableStateOf<String?>(null) }
+    var updateTokenDraft by remember { mutableStateOf("") }
+    var clearSavedUpdateToken by remember { mutableStateOf(false) }
     var importingGeo by remember { mutableStateOf(false) }
 
     val openGeoMmdbLauncher = rememberLauncherForActivityResult(
@@ -879,6 +890,25 @@ fun SettingsScreen(
                         )
                     }
 
+                    // 在线升级卡片
+                    OnlineUpdateCard(
+                        serverUrl = config.updateServerUrl,
+                        update = uiState.update,
+                        onOpenServerConfig = {
+                            updateServerUrlDraft = config.updateServerUrl
+                            updateServerUrlError = null
+                            updateTokenDraft = ""
+                            clearSavedUpdateToken = false
+                            showUpdateServerDialog = true
+                        },
+                        onCheckUpdates = { stateHolder.checkForUpdates(silent = false) },
+                        onDownloadAndInstall = {
+                            stateHolder.downloadAvailableUpdate(onReadyToInstall = onInstallUpdateApk)
+                        },
+                        onCancelDownload = { stateHolder.cancelUpdateDownload() },
+                        onInstallReadyApk = { path -> onInstallUpdateApk(File(path)) },
+                    )
+
                     // 关于与内存卡片
                     MihomoSurfaceCard(
                         modifier = Modifier.fillMaxWidth(),
@@ -951,6 +981,142 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
         }
+    }
+
+    // 在线升级服务器配置弹窗
+    if (showUpdateServerDialog) {
+        val hasSavedToken = uiState.update.hasToken
+        AlertDialog(
+            onDismissRequest = { showUpdateServerDialog = false },
+            containerColor = colors.modalSurface,
+            title = {
+                Text(
+                    text = "配置在线升级服务器",
+                    color = colors.textPrimary,
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MihomoTextField(
+                        value = updateServerUrlDraft,
+                        onValueChange = {
+                            updateServerUrlDraft = it
+                            updateServerUrlError = null
+                        },
+                        label = "升级服务器地址（HTTPS）",
+                        placeholder = "https://updates.example.com",
+                        isError = updateServerUrlError != null,
+                        supportingText = updateServerUrlError
+                            ?: "支持 R2 公开根域名、子路径或完整 latest.json 地址；留空将清空配置",
+                        monospace = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        trailingContent = if (updateServerUrlDraft.isNotEmpty()) {
+                            {
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .clickable(role = Role.Button) {
+                                            updateServerUrlDraft = ""
+                                            updateServerUrlError = null
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = MihomoIcons.Close,
+                                        contentDescription = "清空服务器地址",
+                                        tint = colors.textMuted,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                }
+                            }
+                        } else {
+                            null
+                        },
+                    )
+
+                    MihomoTextField(
+                        value = updateTokenDraft,
+                        onValueChange = {
+                            updateTokenDraft = it
+                            if (it.isNotBlank()) {
+                                clearSavedUpdateToken = false
+                            }
+                        },
+                        label = "访问令牌（可选，Bearer 鉴权）",
+                        placeholder = when {
+                            hasSavedToken && !clearSavedUpdateToken -> "已加密保存，留空则保持不变"
+                            else -> "公开 R2 无需填写"
+                        },
+                        supportingText = when {
+                            clearSavedUpdateToken -> "保存后将从 Keystore 密库清除已存访问令牌"
+                            hasSavedToken -> "已使用 Android Keystore AES-256-GCM 加密存储，输入新值可替换"
+                            else -> "仅对同源 HTTPS 请求附加 Authorization: Bearer 头，跨源自动剥离"
+                        },
+                        isSecret = true,
+                        monospace = true,
+                    )
+
+                    if (hasSavedToken) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            MihomoBadge(
+                                text = if (clearSavedUpdateToken) "待清除已存令牌" else "已配置访问令牌",
+                                tone = if (clearSavedUpdateToken) SemanticTone.Amber else SemanticTone.Violet,
+                                showDot = true,
+                            )
+                            MihomoButton(
+                                text = if (clearSavedUpdateToken) "撤销清除" else "清除已存令牌",
+                                onClick = {
+                                    clearSavedUpdateToken = !clearSavedUpdateToken
+                                    if (clearSavedUpdateToken) {
+                                        updateTokenDraft = ""
+                                    }
+                                },
+                                variant = if (clearSavedUpdateToken) {
+                                    MihomoButtonVariant.Secondary
+                                } else {
+                                    MihomoButtonVariant.Danger
+                                },
+                                compact = true,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val normalized = normalizeUpdateServerUrl(updateServerUrlDraft).getOrElse { err ->
+                            updateServerUrlError = err.message ?: "升级服务器地址格式无效"
+                            return@TextButton
+                        }
+                        val tokenAction = when {
+                            normalized.isEmpty() -> UpdateTokenAction.Clear
+                            updateTokenDraft.isNotBlank() -> UpdateTokenAction.Replace(updateTokenDraft.trim())
+                            clearSavedUpdateToken -> UpdateTokenAction.Clear
+                            else -> UpdateTokenAction.Keep
+                        }
+                        showUpdateServerDialog = false
+                        stateHolder.saveUpdateServerConfig(
+                            serverUrl = normalized,
+                            tokenAction = tokenAction,
+                        )
+                    },
+                ) {
+                    Text("保存", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUpdateServerDialog = false }) {
+                    Text("取消", color = colors.textSecondary)
+                }
+            },
+        )
     }
 
     // 混合代理端口修改弹窗
@@ -1074,6 +1240,380 @@ fun SettingsScreen(
                 stateHolder = stateHolder,
                 onDismiss = { showLogsSheet = false },
             )
+        }
+    }
+}
+
+@Composable
+private fun OnlineUpdateCard(
+    serverUrl: String,
+    update: AppUpdateUiState,
+    onOpenServerConfig: () -> Unit,
+    onCheckUpdates: () -> Unit,
+    onDownloadAndInstall: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onInstallReadyApk: (String) -> Unit,
+) {
+    val colors = MihomoTheme.colors
+    val trimmedServer = serverUrl.trim()
+    val isConfigured = trimmedServer.isNotEmpty()
+    val manifest = update.manifest
+    val matchedAsset = update.matchedAsset
+    val remoteVersion = manifest?.version?.trim()
+        ?.ifEmpty { manifest.tag.trim().removePrefix("v").removePrefix("V") }
+        .orEmpty()
+    val progressPercent = (update.downloadProgress * 100f).toInt().coerceIn(0, 100)
+
+    val (badgeText, badgeTone, showBadgeDot) = when {
+        !isConfigured -> Triple("未配置", SemanticTone.Neutral, false)
+        update.downloading -> Triple("下载中 $progressPercent%", SemanticTone.Accent, true)
+        update.checking -> Triple("检查中", SemanticTone.Accent, true)
+        update.hasUpdate && update.downloadedApkPath != null -> Triple("已就绪", SemanticTone.Emerald, true)
+        update.hasUpdate && remoteVersion.isNotEmpty() -> Triple("发现 v$remoteVersion", SemanticTone.Accent, true)
+        manifest != null && !update.hasUpdate -> Triple("已是最新", SemanticTone.Emerald, true)
+        else -> Triple("已配置", SemanticTone.Neutral, false)
+    }
+
+    val headerSubtitle = buildString {
+        append("当前版本 v")
+        append(BuildConfig.VERSION_NAME)
+        val checkedAt = formatIsoTimeCompact(update.lastCheckedAt)
+        if (isConfigured && checkedAt.isNotEmpty()) {
+            append(" · 检查于 ")
+            append(checkedAt)
+        }
+    }
+
+    MihomoSurfaceCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(0.dp),
+    ) {
+        MihomoSectionHeader(
+            title = "在线升级",
+            subtitle = headerSubtitle,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            trailing = {
+                MihomoBadge(
+                    text = badgeText,
+                    tone = badgeTone,
+                    showDot = showBadgeDot,
+                )
+            },
+        )
+        MihomoHairlineDivider()
+
+        MihomoSettingRow(
+            title = "升级服务器",
+            subtitle = if (isConfigured) trimmedServer else "未配置，点击填写 HTTPS 升级源地址",
+            leadingIcon = MihomoIcons.Server,
+            leadingTint = if (isConfigured) colors.accent else colors.textMuted,
+            showDivider = false,
+            onClick = onOpenServerConfig,
+            trailing = {
+                if (update.hasToken) {
+                    MihomoBadge(
+                        text = "Bearer 令牌",
+                        tone = SemanticTone.Violet,
+                    )
+                }
+                Icon(
+                    imageVector = MihomoIcons.ChevronRight,
+                    contentDescription = null,
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            },
+        )
+
+        MihomoHairlineDivider()
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (!isConfigured) {
+                MihomoInlineBanner(
+                    text = "必须先配置在线升级服务器地址，未配置时无法检查或下载更新。",
+                    tone = SemanticTone.Neutral,
+                    icon = MihomoIcons.Info,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    MihomoButton(
+                        text = "配置服务器",
+                        onClick = onOpenServerConfig,
+                        variant = MihomoButtonVariant.Primary,
+                        leadingIcon = MihomoIcons.Server,
+                        compact = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    MihomoButton(
+                        text = "检查更新",
+                        onClick = {},
+                        variant = MihomoButtonVariant.Secondary,
+                        leadingIcon = MihomoIcons.RefreshCw,
+                        enabled = false,
+                        compact = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            } else {
+                if (!update.errorMessage.isNullOrBlank()) {
+                    MihomoInlineBanner(
+                        text = update.errorMessage,
+                        tone = SemanticTone.Rose,
+                        icon = MihomoIcons.AlertCircle,
+                        maxLines = 4,
+                    )
+                } else if (!update.statusMessage.isNullOrBlank() && !update.hasUpdate && !update.downloading) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = update.statusMessage,
+                            color = colors.textSecondary,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (manifest != null) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            MihomoBadge(
+                                text = if (update.viaProxy) "本地代理回退" else "HTTPS 直连",
+                                tone = if (update.viaProxy) SemanticTone.Amber else SemanticTone.Neutral,
+                            )
+                        }
+                    }
+                }
+
+                if (update.hasUpdate && manifest != null && matchedAsset != null) {
+                    val detailShape = RoundedCornerShape(8.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(detailShape)
+                            .background(colors.insetBg, detailShape)
+                            .border(1.dp, colors.border, detailShape)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "新版本 v$remoteVersion",
+                                color = colors.textPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (matchedAsset.abi.isNotBlank()) {
+                                MihomoBadge(
+                                    text = matchedAsset.abi,
+                                    tone = SemanticTone.Accent,
+                                )
+                            }
+                            if (matchedAsset.sizeBytes > 0L) {
+                                MihomoBadge(
+                                    text = formatBytes(matchedAsset.sizeBytes),
+                                    tone = SemanticTone.Neutral,
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            val publishedLabel = formatIsoTimeCompact(manifest.publishedAt)
+                            Text(
+                                text = if (publishedLabel.isNotEmpty()) {
+                                    "发布于 $publishedLabel"
+                                } else {
+                                    matchedAsset.fileName.ifBlank { "已匹配设备架构安装包" }
+                                },
+                                color = colors.textMuted,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            MihomoBadge(
+                                text = if (update.viaProxy) "本地代理回退" else "HTTPS 直连",
+                                tone = if (update.viaProxy) SemanticTone.Amber else SemanticTone.Neutral,
+                            )
+                        }
+
+                        if (manifest.signingMode.isNotBlank() &&
+                            !manifest.signingMode.equals("release", ignoreCase = true)
+                        ) {
+                            MihomoInlineBanner(
+                                text = "当前版本使用临时签名，覆盖安装失败时需先卸载旧版。",
+                                tone = SemanticTone.Amber,
+                                icon = MihomoIcons.AlertCircle,
+                            )
+                        }
+
+                        val notesText = manifest.notes.trim()
+                        if (notesText.isNotEmpty()) {
+                            MihomoHairlineDivider()
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 136.dp)
+                                    .verticalScroll(rememberScrollState()),
+                            ) {
+                                Text(
+                                    text = notesText,
+                                    color = colors.textSecondary,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.5.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (update.downloading) {
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = buildString {
+                                    append("正在下载 · ")
+                                    append(formatBytes(update.downloadedBytes))
+                                    if (update.totalBytes > 0L) {
+                                        append(" / ")
+                                        append(formatBytes(update.totalBytes))
+                                    }
+                                },
+                                color = colors.textSecondary,
+                                style = MihomoTextStyles.tabularSmall.copy(fontSize = 11.5.sp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "$progressPercent%",
+                                color = colors.accent,
+                                style = MihomoTextStyles.tabularSmall.copy(
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(colors.insetBg),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(update.downloadProgress.coerceIn(0.03f, 1f))
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(colors.accent),
+                            )
+                        }
+                    }
+                }
+
+                when {
+                    update.downloading -> {
+                        MihomoButton(
+                            text = "取消下载",
+                            onClick = onCancelDownload,
+                            variant = MihomoButtonVariant.Danger,
+                            leadingIcon = MihomoIcons.Close,
+                            compact = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    update.hasUpdate && matchedAsset != null && update.downloadedApkPath != null -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            MihomoButton(
+                                text = "立即安装",
+                                onClick = { onInstallReadyApk(update.downloadedApkPath) },
+                                variant = MihomoButtonVariant.Primary,
+                                leadingIcon = MihomoIcons.Download,
+                                compact = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            MihomoButton(
+                                text = "重新检查",
+                                onClick = onCheckUpdates,
+                                variant = MihomoButtonVariant.Secondary,
+                                leadingIcon = MihomoIcons.RefreshCw,
+                                loading = update.checking,
+                                enabled = !update.checking,
+                                compact = true,
+                            )
+                        }
+                    }
+
+                    update.hasUpdate && matchedAsset != null -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            MihomoButton(
+                                text = "下载并安装",
+                                onClick = onDownloadAndInstall,
+                                variant = MihomoButtonVariant.Primary,
+                                leadingIcon = MihomoIcons.Download,
+                                enabled = !update.checking,
+                                compact = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            MihomoButton(
+                                text = "重新检查",
+                                onClick = onCheckUpdates,
+                                variant = MihomoButtonVariant.Secondary,
+                                leadingIcon = MihomoIcons.RefreshCw,
+                                loading = update.checking,
+                                enabled = !update.checking,
+                                compact = true,
+                            )
+                        }
+                    }
+
+                    else -> {
+                        MihomoButton(
+                            text = if (update.checking) "正在检查更新..." else "检查更新",
+                            onClick = onCheckUpdates,
+                            variant = MihomoButtonVariant.Primary,
+                            leadingIcon = MihomoIcons.RefreshCw,
+                            loading = update.checking,
+                            enabled = !update.checking,
+                            compact = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
         }
     }
 }
