@@ -1,17 +1,22 @@
 package com.mihomoturbo.phone.ui.subscriptions
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,23 +26,32 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.mihomoturbo.phone.core.SubscriptionSource
+import com.mihomoturbo.phone.core.SubscriptionTemplateSummary
 import com.mihomoturbo.phone.data.AppStateHolder
 import com.mihomoturbo.phone.data.AppUiState
 import com.mihomoturbo.phone.ui.components.MihomoBadge
@@ -62,6 +77,7 @@ import com.mihomoturbo.phone.ui.components.MihomoSurfaceCard
 import com.mihomoturbo.phone.ui.components.MihomoTextField
 import com.mihomoturbo.phone.ui.components.SegmentOption
 import com.mihomoturbo.phone.ui.components.SemanticTone
+import com.mihomoturbo.phone.ui.components.resolveColors
 import com.mihomoturbo.phone.ui.icons.MihomoIcons
 import com.mihomoturbo.phone.ui.theme.MihomoTextStyles
 import com.mihomoturbo.phone.ui.theme.MihomoTheme
@@ -69,47 +85,83 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private enum class SubImportTab {
-    Url,
-    Text,
-    File,
-    Qr,
+enum class SubscriptionTab(val label: String) {
+    SOURCES("订阅列表"),
+    IMPORT("导入订阅"),
+    STRATEGY("分组策略"),
 }
 
-private val SubImportTabOptions: List<SegmentOption<SubImportTab>> = listOf(
-    SegmentOption(SubImportTab.Url, "链接"),
-    SegmentOption(SubImportTab.Text, "文本"),
-    SegmentOption(SubImportTab.File, "文件"),
-    SegmentOption(SubImportTab.Qr, "扫码"),
+private val SubscriptionTabOptions: List<SegmentOption<SubscriptionTab>> = SubscriptionTab.entries.map { tab ->
+    SegmentOption(tab, tab.label)
+}
+
+private enum class SubImportTab(
+    val label: String,
+    val icon: ImageVector,
+) {
+    Url("链接", MihomoIcons.Link2),
+    Text("文本", MihomoIcons.ClipboardPaste),
+    File("文件", MihomoIcons.FileUp),
+    Qr("扫码", MihomoIcons.QrCode),
+}
+
+private data class SmartGroupBadgeSpec(
+    val label: String,
+    val tone: SemanticTone,
 )
 
-private val GroupStrategyOptions: List<SegmentOption<String>> = listOf(
-    SegmentOption("smart", "智能纯手动分组"),
-    SegmentOption("subscription", "订阅原始分组"),
+private val SmartGroupBadgeSpecs = listOf(
+    SmartGroupBadgeSpec("节点选择", SemanticTone.Accent),
+    SmartGroupBadgeSpec("VPN 出口", SemanticTone.Violet),
+    SmartGroupBadgeSpec("AI 专用", SemanticTone.Emerald),
+    SmartGroupBadgeSpec("流媒体解锁", SemanticTone.Amber),
+    SmartGroupBadgeSpec("中文地区节点", SemanticTone.Neutral),
 )
 
 /**
- * 订阅管理页：支持 URL、文本/URI/Base64、本地 YAML 文件、二维码扫码导入，以及分组策略切换与订阅源管理。
+ * 订阅管理页：顶部固定 3 选项卡分区（订阅列表 / 导入订阅 / 分组策略），
+ * 支持 URL、文本/URI/Base64、本地 YAML 文件、二维码扫码导入，以及纯手动防跳 IP 分组策略与订阅源管理。
  */
 @Composable
 fun SubscriptionsScreen(
     uiState: AppUiState,
     stateHolder: AppStateHolder,
     modifier: Modifier = Modifier,
+    requestedTab: SubscriptionTab? = null,
+    onConsumedRequestedTab: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val colors = MihomoTheme.colors
     val scope = rememberCoroutineScope()
 
-    var importTab by remember { mutableStateOf(SubImportTab.Url) }
-    var urlInput by remember { mutableStateOf("") }
-    var urlNameInput by remember { mutableStateOf("") }
-    var textNameInput by remember { mutableStateOf("") }
-    var textContentInput by remember { mutableStateOf("") }
+    var selectedTabName by rememberSaveable { mutableStateOf(SubscriptionTab.SOURCES.name) }
+    val selectedTab = remember(selectedTabName) {
+        SubscriptionTab.entries.firstOrNull { it.name == selectedTabName } ?: SubscriptionTab.SOURCES
+    }
+    LaunchedEffect(requestedTab) {
+        if (requestedTab != null) {
+            selectedTabName = requestedTab.name
+            onConsumedRequestedTab()
+        }
+    }
+
+    var importTabName by rememberSaveable { mutableStateOf(SubImportTab.Url.name) }
+    val importTab = remember(importTabName) {
+        SubImportTab.entries.firstOrNull { it.name == importTabName } ?: SubImportTab.Url
+    }
+
+    var urlInput by rememberSaveable { mutableStateOf("") }
+    var urlNameInput by rememberSaveable { mutableStateOf("") }
+    var textNameInput by rememberSaveable { mutableStateOf("") }
+    var textContentInput by rememberSaveable { mutableStateOf("") }
     var submitting by remember { mutableStateOf(false) }
 
     var showQrScanner by remember { mutableStateOf(false) }
     var deleteConfirmTarget by remember { mutableStateOf<SubscriptionSource?>(null) }
+
+    val sourcesListState = rememberLazyListState()
+    val importScrollState = rememberScrollState()
+    val strategyScrollState = rememberScrollState()
 
     val openYamlLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -131,8 +183,11 @@ fun SubscriptionsScreen(
             stateHolder.importSubscriptionText(
                 content = content,
                 name = derivedName,
-                onResult = {
+                onResult = { result ->
                     submitting = false
+                    if (result.isSuccess) {
+                        selectedTabName = SubscriptionTab.SOURCES.name
+                    }
                 },
             )
         }
@@ -145,282 +200,139 @@ fun SubscriptionsScreen(
         uiState.subscriptions.count { it.type == "url" }
     }
 
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        // 顶部概览与全量刷新条
-        item(key = "sub_header") {
-            MihomoSurfaceCard(
+    Column(modifier = modifier.fillMaxSize()) {
+        // 顶部固定 3 等宽选项卡栏（对齐设置页与诊断页固定顶栏风格）
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.barBg)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+        ) {
+            MihomoSegmentedControl(
+                options = SubscriptionTabOptions,
+                selectedValue = selectedTab,
+                onSelect = { selectedTabName = it.name },
+                equalWidth = true,
+                compact = true,
                 modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(
-                            text = "订阅管理",
-                            color = colors.textPrimary,
-                            style = MaterialTheme.typography.titleMedium,
+            )
+        }
+        MihomoHairlineDivider()
+
+        // 各选项卡独立滚动区（无 rootBg 遮挡，自然透出全局光学光场）
+        when (selectedTab) {
+            SubscriptionTab.SOURCES -> {
+                SubscriptionSourcesTab(
+                    uiState = uiState,
+                    listState = sourcesListState,
+                    isBusy = isBusy,
+                    urlSubCount = urlSubCount,
+                    groupStrategy = groupStrategy,
+                    refreshingAll = uiState.busyAction == "正在刷新全部订阅",
+                    onRefreshAll = { stateHolder.refreshAllSubscriptions() },
+                    onRefreshSource = { id -> stateHolder.refreshSubscription(id) },
+                    onCopyUrl = { url ->
+                        copyToClipboard(context, "订阅链接", url)
+                        stateHolder.showToast("已复制订阅链接")
+                    },
+                    onDeleteRequest = { source -> deleteConfirmTarget = source },
+                    onOpenImportTab = { selectedTabName = SubscriptionTab.IMPORT.name },
+                    onOpenStrategyTab = { selectedTabName = SubscriptionTab.STRATEGY.name },
+                    onOpenQrScanner = { showQrScanner = true },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                )
+            }
+
+            SubscriptionTab.IMPORT -> {
+                SubscriptionImportTab(
+                    scrollState = importScrollState,
+                    importTab = importTab,
+                    onSelectImportTab = { importTabName = it.name },
+                    urlInput = urlInput,
+                    onUrlInputChange = { urlInput = it },
+                    urlNameInput = urlNameInput,
+                    onUrlNameInputChange = { urlNameInput = it },
+                    textNameInput = textNameInput,
+                    onTextNameInputChange = { textNameInput = it },
+                    textContentInput = textContentInput,
+                    onTextContentInputChange = { textContentInput = it },
+                    isBusy = isBusy,
+                    submitting = submitting,
+                    busyAction = uiState.busyAction,
+                    onPasteUrl = {
+                        val clip = readClipboard(context)
+                        if (!clip.isNullOrBlank()) {
+                            urlInput = clip.trim()
+                        } else {
+                            stateHolder.showToast("剪贴板暂无内容", isError = true)
+                        }
+                    },
+                    onSubmitUrl = {
+                        val cleanUrl = urlInput.trim()
+                        if (cleanUrl.isEmpty()) {
+                            stateHolder.showToast("请输入有效的订阅链接", isError = true)
+                            return@SubscriptionImportTab
+                        }
+                        submitting = true
+                        stateHolder.importSubscriptionUrl(
+                            url = cleanUrl,
+                            name = urlNameInput.trim(),
+                            onResult = { result ->
+                                submitting = false
+                                if (result.isSuccess) {
+                                    urlInput = ""
+                                    urlNameInput = ""
+                                    selectedTabName = SubscriptionTab.SOURCES.name
+                                }
+                            },
                         )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = "${uiState.subscriptions.size} 个订阅源",
-                                color = colors.textMuted,
-                                style = MihomoTextStyles.tabularSmall,
-                            )
-                            Text(
-                                text = "${uiState.totalNodeCount} 个有效节点",
-                                color = colors.textMuted,
-                                style = MihomoTextStyles.tabularSmall,
-                            )
-                            if (uiState.dedupRemovedCount > 0) {
-                                MihomoBadge(
-                                    text = "已去重 ${uiState.dedupRemovedCount}",
-                                    tone = SemanticTone.Emerald,
-                                )
-                            }
+                    },
+                    onPasteText = {
+                        val clip = readClipboard(context)
+                        if (!clip.isNullOrBlank()) {
+                            textContentInput = clip
+                        } else {
+                            stateHolder.showToast("剪贴板暂无文本内容", isError = true)
                         }
-                    }
-
-                    MihomoButton(
-                        text = "全部刷新",
-                        onClick = { stateHolder.refreshAllSubscriptions() },
-                        variant = MihomoButtonVariant.Secondary,
-                        leadingIcon = MihomoIcons.RefreshCw,
-                        enabled = !isBusy && urlSubCount > 0,
-                        loading = uiState.busyAction == "正在刷新全部订阅",
-                        compact = true,
-                    )
-                }
+                    },
+                    onSubmitText = {
+                        val content = textContentInput.trim()
+                        if (content.isEmpty()) {
+                            stateHolder.showToast("请先输入或粘贴节点内容", isError = true)
+                            return@SubscriptionImportTab
+                        }
+                        submitting = true
+                        stateHolder.importSubscriptionText(
+                            content = content,
+                            name = textNameInput.trim(),
+                            onResult = { result ->
+                                submitting = false
+                                if (result.isSuccess) {
+                                    textNameInput = ""
+                                    textContentInput = ""
+                                    selectedTabName = SubscriptionTab.SOURCES.name
+                                }
+                            },
+                        )
+                    },
+                    onPickLocalFile = { openYamlLauncher.launch(arrayOf("*/*")) },
+                    onOpenQrScanner = { showQrScanner = true },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                )
             }
-        }
 
-        // 导入订阅卡片（4 种方式切换）
-        item(key = "sub_import_card") {
-            MihomoSurfaceCard(
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(12.dp),
-            ) {
-                MihomoSectionHeader(
-                    title = "导入订阅或节点",
-                    subtitle = "支持 Clash / Mihomo YAML、Base64 订阅及多协议节点链接",
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-
-                MihomoSegmentedControl(
-                    options = SubImportTabOptions,
-                    selectedValue = importTab,
-                    onSelect = { importTab = it },
-                    equalWidth = true,
-                    compact = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                when (importTab) {
-                    SubImportTab.Url -> {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            MihomoTextField(
-                                value = urlInput,
-                                onValueChange = { urlInput = it },
-                                label = "订阅链接（URL）",
-                                placeholder = "https://example.com/sub?token=...",
-                                monospace = true,
-                                trailingContent = {
-                                    MihomoIconButton(
-                                        icon = MihomoIcons.ClipboardPaste,
-                                        contentDescription = "粘贴剪贴板链接",
-                                        onClick = {
-                                            val clip = readClipboard(context)
-                                            if (!clip.isNullOrBlank()) {
-                                                urlInput = clip.trim()
-                                            } else {
-                                                stateHolder.showToast("剪贴板暂无内容", isError = true)
-                                            }
-                                        },
-                                        size = 26.dp,
-                                        iconSize = 14.dp,
-                                    )
-                                },
-                            )
-                            MihomoTextField(
-                                value = urlNameInput,
-                                onValueChange = { urlNameInput = it },
-                                label = "订阅名称（可选）",
-                                placeholder = "留空自动从响应头或域名识别",
-                            )
-                            MihomoButton(
-                                text = "拉取并导入",
-                                onClick = {
-                                    val cleanUrl = urlInput.trim()
-                                    if (cleanUrl.isEmpty()) {
-                                        stateHolder.showToast("请输入有效的订阅链接", isError = true)
-                                        return@MihomoButton
-                                    }
-                                    submitting = true
-                                    stateHolder.importSubscriptionUrl(
-                                        url = cleanUrl,
-                                        name = urlNameInput.trim(),
-                                        onResult = { result ->
-                                            submitting = false
-                                            if (result.isSuccess) {
-                                                urlInput = ""
-                                                urlNameInput = ""
-                                            }
-                                        },
-                                    )
-                                },
-                                variant = MihomoButtonVariant.Primary,
-                                leadingIcon = MihomoIcons.Link2,
-                                enabled = !isBusy && urlInput.isNotBlank(),
-                                loading = submitting || uiState.busyAction == "正在拉取订阅链接",
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    }
-
-                    SubImportTab.Text -> {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            MihomoTextField(
-                                value = textNameInput,
-                                onValueChange = { textNameInput = it },
-                                label = "订阅名称（可选）",
-                                placeholder = "例如 剪贴板导入节点",
-                            )
-                            MihomoTextField(
-                                value = textContentInput,
-                                onValueChange = { textContentInput = it },
-                                label = "节点文本 / YAML / Base64",
-                                placeholder = "粘贴 vless:// / hysteria2:// / ss:// / trojan:// 链接或完整 Clash YAML...",
-                                singleLine = false,
-                                minLines = 4,
-                                maxLines = 8,
-                                monospace = true,
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                MihomoButton(
-                                    text = "粘贴剪贴板",
-                                    onClick = {
-                                        val clip = readClipboard(context)
-                                        if (!clip.isNullOrBlank()) {
-                                            textContentInput = clip
-                                        } else {
-                                            stateHolder.showToast("剪贴板暂无文本内容", isError = true)
-                                        }
-                                    },
-                                    variant = MihomoButtonVariant.Secondary,
-                                    leadingIcon = MihomoIcons.ClipboardPaste,
-                                    compact = true,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                MihomoButton(
-                                    text = "解析并导入",
-                                    onClick = {
-                                        val content = textContentInput.trim()
-                                        if (content.isEmpty()) {
-                                            stateHolder.showToast("请先输入或粘贴节点内容", isError = true)
-                                            return@MihomoButton
-                                        }
-                                        submitting = true
-                                        stateHolder.importSubscriptionText(
-                                            content = content,
-                                            name = textNameInput.trim(),
-                                            onResult = { result ->
-                                                submitting = false
-                                                if (result.isSuccess) {
-                                                    textNameInput = ""
-                                                    textContentInput = ""
-                                                }
-                                            },
-                                        )
-                                    },
-                                    variant = MihomoButtonVariant.Primary,
-                                    leadingIcon = MihomoIcons.Plus,
-                                    enabled = !isBusy && textContentInput.isNotBlank(),
-                                    loading = submitting || uiState.busyAction == "正在解析订阅内容",
-                                    compact = true,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
-                    }
-
-                    SubImportTab.File -> {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            MihomoInlineBanner(
-                                text = "支持从手机存储选择 Clash/Mihomo .yaml / .yml 配置文件或纯节点 .txt 文本，导入后自动解析去重并提取策略模板。",
-                                tone = SemanticTone.Neutral,
-                                icon = MihomoIcons.Info,
-                                maxLines = 3,
-                            )
-                            MihomoButton(
-                                text = "选择本地 YAML / 文本文件",
-                                onClick = { openYamlLauncher.launch(arrayOf("*/*")) },
-                                variant = MihomoButtonVariant.Primary,
-                                leadingIcon = MihomoIcons.FileUp,
-                                enabled = !isBusy,
-                                loading = submitting,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    }
-
-                    SubImportTab.Qr -> {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            MihomoInlineBanner(
-                                text = "支持扫描机场订阅 URL 二维码或单节点 URI 二维码（vless / vmess / hy2 / ss / trojan 等），同时支持从相册选图识别。",
-                                tone = SemanticTone.Accent,
-                                icon = MihomoIcons.QrCode,
-                                maxLines = 3,
-                            )
-                            MihomoButton(
-                                text = "打开扫一扫",
-                                onClick = { showQrScanner = true },
-                                variant = MihomoButtonVariant.Primary,
-                                leadingIcon = MihomoIcons.QrCode,
-                                enabled = !isBusy,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // 分组策略卡片
-        item(key = "sub_strategy_card") {
-            MihomoSurfaceCard(
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(12.dp),
-            ) {
-                MihomoSectionHeader(
-                    title = "节点分组策略",
-                    subtitle = "控制代理页策略组与分流规则的编译方式",
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-
-                MihomoSegmentedControl(
-                    options = GroupStrategyOptions,
-                    selectedValue = groupStrategy,
-                    onSelect = { nextStrategy ->
+            SubscriptionTab.STRATEGY -> {
+                SubscriptionStrategyTab(
+                    scrollState = strategyScrollState,
+                    groupStrategy = groupStrategy,
+                    selectedTemplateId = selectedTemplateId,
+                    templates = uiState.subTemplates,
+                    isBusy = isBusy,
+                    onSelectStrategy = { nextStrategy ->
                         if (nextStrategy != groupStrategy) {
                             val defaultTemplateId = if (nextStrategy == "subscription") {
                                 selectedTemplateId.ifBlank { uiState.subTemplates.firstOrNull()?.sourceId.orEmpty() }
@@ -430,147 +342,15 @@ fun SubscriptionsScreen(
                             stateHolder.setGroupStrategy(nextStrategy, defaultTemplateId)
                         }
                     },
-                    enabled = !isBusy,
-                    equalWidth = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                if (groupStrategy == "smart") {
-                    MihomoInlineBanner(
-                        text = "智能纯手动分组：自动按中文地区聚合生成纯手动 select 策略组（节点选择、VPN 出口、AI 专用、流媒体解锁等），绝不使用 url-test 自动切换，杜绝出口 IP 漂移触发风控。",
-                        tone = SemanticTone.Emerald,
-                        icon = MihomoIcons.Shield,
-                        maxLines = 4,
-                    )
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        MihomoInlineBanner(
-                            text = "订阅原始分组：保留订阅源原有分组与离线安全规则，并自动前置注入已启用的 VPN 内网分流规则与「VPN 出口」。",
-                            tone = SemanticTone.Accent,
-                            icon = MihomoIcons.Layers,
-                            maxLines = 3,
-                        )
-
-                        if (uiState.subTemplates.isEmpty()) {
-                            MihomoInlineBanner(
-                                text = "当前暂无可用订阅策略模板，请先导入或刷新 Clash/Mihomo YAML 格式订阅，暂自动回退至智能分组。",
-                                tone = SemanticTone.Amber,
-                                icon = MihomoIcons.AlertCircle,
-                                maxLines = 3,
-                            )
-                        } else {
-                            Text(
-                                text = "选择生效的订阅模板",
-                                color = colors.textSecondary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            val activeTemplateId = selectedTemplateId.ifBlank {
-                                uiState.subTemplates.first().sourceId
-                            }
-                            uiState.subTemplates.forEach { tpl ->
-                                val selected = tpl.sourceId == activeTemplateId
-                                val rowShape = RoundedCornerShape(8.dp)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(rowShape)
-                                        .background(if (selected) colors.rowSelected else colors.insetBg, rowShape)
-                                        .border(
-                                            1.dp,
-                                            if (selected) colors.accentBorder else colors.border,
-                                            rowShape,
-                                        )
-                                        .clickable(enabled = !isBusy, role = Role.RadioButton) {
-                                            if (!selected) {
-                                                stateHolder.setGroupStrategy("subscription", tpl.sourceId)
-                                            }
-                                        }
-                                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(16.dp)
-                                            .clip(CircleShape)
-                                            .background(if (selected) colors.accent else colors.cardBg)
-                                            .border(
-                                                1.dp,
-                                                if (selected) colors.accent else colors.borderStrong,
-                                                CircleShape,
-                                            ),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        if (selected) {
-                                            Icon(
-                                                imageVector = MihomoIcons.Check,
-                                                contentDescription = null,
-                                                tint = colors.accentText,
-                                                modifier = Modifier.size(10.dp),
-                                            )
-                                        }
-                                    }
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = tpl.sourceName.ifBlank { "订阅模板" },
-                                            color = colors.textPrimary,
-                                            fontSize = 12.5.sp,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            text = "${tpl.groupCount} 个策略组 · ${tpl.ruleCount} 条规则",
-                                            color = colors.textMuted,
-                                            style = MihomoTextStyles.tabularSmall,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 订阅源列表分区标题
-        item(key = "sub_list_header") {
-            MihomoSectionHeader(
-                title = "已导入订阅源（${uiState.subscriptions.size}）",
-                subtitle = if (uiState.subscriptions.isEmpty()) null else "自动对多订阅重复节点执行指纹去重",
-            )
-        }
-
-        if (uiState.subscriptions.isEmpty()) {
-            item(key = "sub_empty") {
-                MihomoEmptyState(
-                    title = "尚未导入任何订阅",
-                    description = "可通过上方链接拉取、剪贴板粘贴、本地 YAML 文件或二维码扫码快速添加代理节点",
-                    icon = MihomoIcons.Layers,
-                    actionLabel = "打开扫一扫",
-                    actionIcon = MihomoIcons.QrCode,
-                    onAction = { showQrScanner = true },
+                    onSelectTemplate = { sourceId ->
+                        stateHolder.setGroupStrategy("subscription", sourceId)
+                    },
+                    onOpenImportTab = { selectedTabName = SubscriptionTab.IMPORT.name },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
                 )
             }
-        } else {
-            items(
-                items = uiState.subscriptions,
-                key = { it.id },
-            ) { sub ->
-                SubscriptionSourceCard(
-                    source = sub,
-                    busy = isBusy,
-                    onRefresh = { stateHolder.refreshSubscription(sub.id) },
-                    onDelete = { deleteConfirmTarget = sub },
-                )
-            }
-        }
-
-        item(key = "sub_bottom_spacer") {
-            Spacer(modifier = Modifier.height(12.dp))
         }
     }
 
@@ -634,13 +414,23 @@ fun SubscriptionsScreen(
                         stateHolder.importSubscriptionUrl(
                             url = trimmed,
                             name = "",
-                            onResult = { submitting = false },
+                            onResult = { result ->
+                                submitting = false
+                                if (result.isSuccess) {
+                                    selectedTabName = SubscriptionTab.SOURCES.name
+                                }
+                            },
                         )
                     } else {
                         stateHolder.importSubscriptionText(
                             content = trimmed,
                             name = "扫码导入",
-                            onResult = { submitting = false },
+                            onResult = { result ->
+                                submitting = false
+                                if (result.isSuccess) {
+                                    selectedTabName = SubscriptionTab.SOURCES.name
+                                }
+                            },
                         )
                     }
                 },
@@ -650,20 +440,719 @@ fun SubscriptionsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SubscriptionSourcesTab(
+    uiState: AppUiState,
+    listState: LazyListState,
+    isBusy: Boolean,
+    urlSubCount: Int,
+    groupStrategy: String,
+    refreshingAll: Boolean,
+    onRefreshAll: () -> Unit,
+    onRefreshSource: (String) -> Unit,
+    onCopyUrl: (String) -> Unit,
+    onDeleteRequest: (SubscriptionSource) -> Unit,
+    onOpenImportTab: () -> Unit,
+    onOpenStrategyTab: () -> Unit,
+    onOpenQrScanner: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MihomoTheme.colors
+
+    LazyColumn(
+        state = listState,
+        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // 顶部概览与快捷刷新/扫码条
+        item(key = "sub_overview_card") {
+            MihomoSurfaceCard(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "订阅概览",
+                        color = colors.textPrimary,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+
+                    MihomoIconButton(
+                        icon = MihomoIcons.QrCode,
+                        contentDescription = "扫码导入",
+                        onClick = onOpenQrScanner,
+                        enabled = !isBusy,
+                        size = 32.dp,
+                        iconSize = 15.dp,
+                    )
+
+                    MihomoButton(
+                        text = "全部刷新",
+                        onClick = onRefreshAll,
+                        variant = MihomoButtonVariant.Secondary,
+                        leadingIcon = MihomoIcons.RefreshCw,
+                        enabled = !isBusy && urlSubCount > 0,
+                        loading = refreshingAll,
+                        compact = true,
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "${uiState.subscriptions.size} 个订阅源",
+                        color = colors.textSecondary,
+                        style = MihomoTextStyles.tabularSmall,
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                    )
+                    Text(
+                        text = "·",
+                        color = colors.textMuted,
+                        style = MihomoTextStyles.tabularSmall,
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                    )
+                    Text(
+                        text = "${uiState.totalNodeCount} 个有效节点",
+                        color = colors.textSecondary,
+                        style = MihomoTextStyles.tabularSmall,
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                    )
+                    if (uiState.dedupRemovedCount > 0) {
+                        MihomoBadge(
+                            text = "已去重 ${uiState.dedupRemovedCount}",
+                            tone = SemanticTone.Emerald,
+                            modifier = Modifier.align(Alignment.CenterVertically),
+                        )
+                    }
+                    MihomoBadge(
+                        text = if (groupStrategy == "subscription") "原始分组" else "智能手动",
+                        tone = if (groupStrategy == "subscription") SemanticTone.Accent else SemanticTone.Emerald,
+                        showDot = true,
+                        modifier = Modifier
+                            .align(Alignment.CenterVertically)
+                            .clip(RoundedCornerShape(5.dp))
+                            .clickable(role = Role.Button, onClick = onOpenStrategyTab),
+                    )
+                }
+            }
+        }
+
+        if (uiState.subscriptions.isEmpty()) {
+            item(key = "sub_empty") {
+                MihomoEmptyState(
+                    title = "尚未导入任何订阅",
+                    description = "支持机场链接、剪贴板节点文本、本地 YAML 文件或二维码扫码导入，多源节点自动指纹去重",
+                    icon = MihomoIcons.Layers,
+                    actionLabel = "前往导入订阅",
+                    actionIcon = MihomoIcons.Plus,
+                    onAction = onOpenImportTab,
+                )
+            }
+        } else {
+            item(key = "sub_list_header") {
+                MihomoSectionHeader(
+                    title = "已导入订阅源（${uiState.subscriptions.size}）",
+                    subtitle = "自动对多订阅重复节点执行指纹去重",
+                    trailing = {
+                        MihomoButton(
+                            text = "导入",
+                            onClick = onOpenImportTab,
+                            variant = MihomoButtonVariant.Ghost,
+                            leadingIcon = MihomoIcons.Plus,
+                            compact = true,
+                        )
+                    },
+                )
+            }
+
+            items(
+                items = uiState.subscriptions,
+                key = { it.id },
+            ) { sub ->
+                SubscriptionSourceCard(
+                    source = sub,
+                    busy = isBusy,
+                    onRefresh = { onRefreshSource(sub.id) },
+                    onCopyUrl = { onCopyUrl(sub.url) },
+                    onDelete = { onDeleteRequest(sub) },
+                )
+            }
+        }
+
+        item(key = "sub_bottom_spacer") {
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun SubscriptionImportTab(
+    scrollState: ScrollState,
+    importTab: SubImportTab,
+    onSelectImportTab: (SubImportTab) -> Unit,
+    urlInput: String,
+    onUrlInputChange: (String) -> Unit,
+    urlNameInput: String,
+    onUrlNameInputChange: (String) -> Unit,
+    textNameInput: String,
+    onTextNameInputChange: (String) -> Unit,
+    textContentInput: String,
+    onTextContentInputChange: (String) -> Unit,
+    isBusy: Boolean,
+    submitting: Boolean,
+    busyAction: String?,
+    onPasteUrl: () -> Unit,
+    onSubmitUrl: () -> Unit,
+    onPasteText: () -> Unit,
+    onSubmitText: () -> Unit,
+    onPickLocalFile: () -> Unit,
+    onOpenQrScanner: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .verticalScroll(scrollState)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // 4 种导入方式图标瓷砖切换栏
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SubImportTab.entries.forEach { method ->
+                ImportMethodTile(
+                    icon = method.icon,
+                    label = method.label,
+                    selected = method == importTab,
+                    onClick = { onSelectImportTab(method) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        // 当前方式主表单卡片
+        MihomoSurfaceCard(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(12.dp),
+        ) {
+            when (importTab) {
+                SubImportTab.Url -> {
+                    MihomoSectionHeader(
+                        title = "订阅链接导入",
+                        subtitle = "拉取远程 Clash / Mihomo YAML 或 Base64 订阅链接",
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        MihomoTextField(
+                            value = urlInput,
+                            onValueChange = onUrlInputChange,
+                            label = "订阅链接（URL）",
+                            placeholder = "https://example.com/sub?token=...",
+                            monospace = true,
+                            trailingContent = {
+                                if (urlInput.isNotEmpty()) {
+                                    MihomoIconButton(
+                                        icon = MihomoIcons.Close,
+                                        contentDescription = "清空链接",
+                                        onClick = { onUrlInputChange("") },
+                                        size = 26.dp,
+                                        iconSize = 13.dp,
+                                    )
+                                }
+                                MihomoIconButton(
+                                    icon = MihomoIcons.ClipboardPaste,
+                                    contentDescription = "粘贴剪贴板链接",
+                                    onClick = onPasteUrl,
+                                    size = 26.dp,
+                                    iconSize = 14.dp,
+                                )
+                            },
+                        )
+                        MihomoTextField(
+                            value = urlNameInput,
+                            onValueChange = onUrlNameInputChange,
+                            label = "订阅名称（可选）",
+                            placeholder = "留空自动从响应头或域名识别",
+                        )
+                        MihomoButton(
+                            text = "拉取并导入",
+                            onClick = onSubmitUrl,
+                            variant = MihomoButtonVariant.Primary,
+                            leadingIcon = MihomoIcons.Link2,
+                            enabled = !isBusy && urlInput.isNotBlank(),
+                            loading = submitting || busyAction == "正在拉取订阅链接",
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+
+                SubImportTab.Text -> {
+                    MihomoSectionHeader(
+                        title = "文本与节点链接导入",
+                        subtitle = "粘贴多协议 URI 链接、Base64 内容或完整 Clash YAML",
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        MihomoTextField(
+                            value = textNameInput,
+                            onValueChange = onTextNameInputChange,
+                            label = "订阅名称（可选）",
+                            placeholder = "例如 剪贴板导入节点",
+                        )
+                        MihomoTextField(
+                            value = textContentInput,
+                            onValueChange = onTextContentInputChange,
+                            label = "节点文本 / YAML / Base64",
+                            placeholder = "粘贴 vless:// / hysteria2:// / ss:// / trojan:// 链接或完整 Clash YAML...",
+                            singleLine = false,
+                            minLines = 6,
+                            maxLines = 10,
+                            monospace = true,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            MihomoButton(
+                                text = "粘贴剪贴板",
+                                onClick = onPasteText,
+                                variant = MihomoButtonVariant.Secondary,
+                                leadingIcon = MihomoIcons.ClipboardPaste,
+                                compact = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            MihomoButton(
+                                text = "解析并导入",
+                                onClick = onSubmitText,
+                                variant = MihomoButtonVariant.Primary,
+                                leadingIcon = MihomoIcons.Plus,
+                                enabled = !isBusy && textContentInput.isNotBlank(),
+                                loading = submitting || busyAction == "正在解析订阅内容",
+                                compact = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+
+                SubImportTab.File -> {
+                    MihomoSectionHeader(
+                        title = "本地配置文件导入",
+                        subtitle = "从手机存储选择 YAML 配置或纯节点文本文件",
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        MihomoInlineBanner(
+                            text = "支持从手机存储选择 Clash/Mihomo .yaml / .yml 配置文件或纯节点 .txt 文本，导入后自动解析去重并提取策略模板。",
+                            tone = SemanticTone.Neutral,
+                            icon = MihomoIcons.Info,
+                            maxLines = 3,
+                        )
+                        MihomoButton(
+                            text = "选择本地 YAML / 文本文件",
+                            onClick = onPickLocalFile,
+                            variant = MihomoButtonVariant.Primary,
+                            leadingIcon = MihomoIcons.FileUp,
+                            enabled = !isBusy,
+                            loading = submitting,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+
+                SubImportTab.Qr -> {
+                    MihomoSectionHeader(
+                        title = "二维码扫码导入",
+                        subtitle = "支持相机实时扫码与相册图片识别",
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        MihomoInlineBanner(
+                            text = "支持扫描机场订阅 URL 二维码或单节点 URI 二维码（vless / vmess / hy2 / ss / trojan 等），同时支持从相册选图识别。",
+                            tone = SemanticTone.Accent,
+                            icon = MihomoIcons.QrCode,
+                            maxLines = 3,
+                        )
+                        MihomoButton(
+                            text = "打开扫一扫",
+                            onClick = onOpenQrScanner,
+                            variant = MihomoButtonVariant.Primary,
+                            leadingIcon = MihomoIcons.QrCode,
+                            enabled = !isBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        }
+
+        // 轻量协议兼容性说明条
+        MihomoInlineBanner(
+            text = "兼容 Clash / Mihomo YAML、Base64、proxy-providers 及常见多协议节点链接，导入成功后自动指纹去重并展示于「订阅列表」。",
+            tone = SemanticTone.Neutral,
+            icon = MihomoIcons.Info,
+            maxLines = 3,
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun ImportMethodTile(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MihomoTheme.colors
+    val shape = RoundedCornerShape(10.dp)
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) colors.accentBg else colors.cardBg,
+        animationSpec = tween(durationMillis = 140),
+        label = "importTileBg",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) colors.accentBorder else colors.cardSpecularBorder,
+        animationSpec = tween(durationMillis = 140),
+        label = "importTileBorder",
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (selected) colors.accent else colors.textSecondary,
+        animationSpec = tween(durationMillis = 140),
+        label = "importTileContent",
+    )
+
+    Column(
+        modifier = modifier
+            .height(56.dp)
+            .clip(shape)
+            .background(bgColor, shape)
+            .border(1.dp, borderColor, shape)
+            .clickable(role = Role.Tab, onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = contentColor,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            text = label,
+            color = contentColor,
+            fontSize = 11.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SubscriptionStrategyTab(
+    scrollState: ScrollState,
+    groupStrategy: String,
+    selectedTemplateId: String,
+    templates: List<SubscriptionTemplateSummary>,
+    isBusy: Boolean,
+    onSelectStrategy: (String) -> Unit,
+    onSelectTemplate: (String) -> Unit,
+    onOpenImportTab: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MihomoTheme.colors
+
+    Column(
+        modifier = modifier
+            .verticalScroll(scrollState)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // 策略模式选择卡片
+        MihomoSurfaceCard(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(12.dp),
+        ) {
+            MihomoSectionHeader(
+                title = "节点分组策略",
+                subtitle = "控制代理页策略组与分流规则的编译方式",
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+
+            StrategyOptionCard(
+                title = "智能纯手动分组",
+                badgeText = "防跳 IP",
+                badgeTone = SemanticTone.Emerald,
+                description = "自动按中文地区生成纯手动 select 策略组，绝不使用 url-test 自动切换，杜绝出口 IP 漂移触发 AI、流媒体或金融风控。",
+                selected = groupStrategy == "smart",
+                enabled = !isBusy,
+                onClick = { onSelectStrategy("smart") },
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            StrategyOptionCard(
+                title = "订阅原始分组",
+                badgeText = if (templates.isEmpty()) "待导入模板" else "模板 ${templates.size}",
+                badgeTone = if (templates.isEmpty()) SemanticTone.Neutral else SemanticTone.Accent,
+                description = "保留订阅源原有分组与离线安全规则，并自动前置注入已启用的 VPN 内网分流规则与「VPN 出口」。",
+                selected = groupStrategy == "subscription",
+                enabled = !isBusy,
+                onClick = { onSelectStrategy("subscription") },
+            )
+        }
+
+        // 当前策略详情或模板选择卡片
+        if (groupStrategy == "smart") {
+            MihomoSurfaceCard(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(12.dp),
+            ) {
+                MihomoSectionHeader(
+                    title = "内置纯手动分组结构",
+                    subtitle = "全部策略组采用手动 select，保障单会话出口一致",
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SmartGroupBadgeSpecs.forEach { spec ->
+                        MihomoBadge(
+                            text = spec.label,
+                            tone = spec.tone,
+                            showDot = true,
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                MihomoInlineBanner(
+                    text = "导入或刷新订阅后自动按中文地区归类节点，并前置注入已启用 VPN 的内网分流与「VPN 出口」。",
+                    tone = SemanticTone.Emerald,
+                    icon = MihomoIcons.Shield,
+                    maxLines = 3,
+                )
+            }
+        } else {
+            MihomoSurfaceCard(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(12.dp),
+            ) {
+                MihomoSectionHeader(
+                    title = "生效的订阅模板",
+                    subtitle = "选择用于生成代理策略组与分流规则的 YAML 模板",
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+
+                if (templates.isEmpty()) {
+                    MihomoInlineBanner(
+                        text = "当前暂无可用订阅策略模板，请先导入或刷新 Clash/Mihomo YAML 格式订阅，暂自动回退至智能分组。",
+                        tone = SemanticTone.Amber,
+                        icon = MihomoIcons.AlertCircle,
+                        actionLabel = "去导入",
+                        onAction = onOpenImportTab,
+                        maxLines = 3,
+                    )
+                } else {
+                    val activeTemplateId = selectedTemplateId.ifBlank {
+                        templates.first().sourceId
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        templates.forEach { tpl ->
+                            val selected = tpl.sourceId == activeTemplateId
+                            val rowShape = RoundedCornerShape(8.dp)
+                            val updatedText = formatIsoTimeCompact(tpl.updatedAt)
+                            val metaLine = buildString {
+                                append("${tpl.groupCount} 个策略组 · ${tpl.ruleCount} 条规则")
+                                if (updatedText.isNotEmpty()) {
+                                    append(" · $updatedText")
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(rowShape)
+                                    .background(if (selected) colors.rowSelected else colors.insetBg, rowShape)
+                                    .border(
+                                        1.dp,
+                                        if (selected) colors.accentBorder else colors.border,
+                                        rowShape,
+                                    )
+                                    .clickable(enabled = !isBusy, role = Role.RadioButton) {
+                                        if (!selected) {
+                                            onSelectTemplate(tpl.sourceId)
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                SelectionRadioDot(selected = selected)
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = tpl.sourceName.ifBlank { "订阅模板" },
+                                        color = colors.textPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = metaLine,
+                                        color = colors.textMuted,
+                                        style = MihomoTextStyles.tabularSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun StrategyOptionCard(
+    title: String,
+    badgeText: String,
+    badgeTone: SemanticTone,
+    description: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = MihomoTheme.colors
+    val shape = RoundedCornerShape(9.dp)
+    val bgColor = if (selected) colors.rowSelected else colors.insetBg
+    val borderColor = if (selected) colors.accentBorder else colors.border
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(bgColor, shape)
+            .border(1.dp, borderColor, shape)
+            .clickable(enabled = enabled, role = Role.RadioButton, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 10.dp)
+            .alpha(if (enabled) 1f else 0.6f),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(modifier = Modifier.padding(top = 2.dp)) {
+            SelectionRadioDot(selected = selected)
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = title,
+                    color = colors.textPrimary,
+                    fontSize = 13.5.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                MihomoBadge(text = badgeText, tone = badgeTone)
+            }
+            Text(
+                text = description,
+                color = colors.textMuted,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SelectionRadioDot(selected: Boolean) {
+    val colors = MihomoTheme.colors
+    Box(
+        modifier = Modifier
+            .size(16.dp)
+            .clip(CircleShape)
+            .background(if (selected) colors.accent else colors.cardBg)
+            .border(
+                1.dp,
+                if (selected) colors.accent else colors.borderStrong,
+                CircleShape,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (selected) {
+            Icon(
+                imageVector = MihomoIcons.Check,
+                contentDescription = null,
+                tint = colors.accentText,
+                modifier = Modifier.size(10.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SubscriptionSourceCard(
     source: SubscriptionSource,
     busy: Boolean,
     onRefresh: () -> Unit,
+    onCopyUrl: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val colors = MihomoTheme.colors
-    val (typeLabel, typeTone) = when (source.type.lowercase()) {
-        "url" -> "链接" to SemanticTone.Accent
-        "file" -> "文件" to SemanticTone.Emerald
-        else -> "文本" to SemanticTone.Violet
+    val normalizedType = source.type.lowercase()
+    val (typeLabel, typeTone, typeIcon) = when (normalizedType) {
+        "url" -> Triple("链接", SemanticTone.Accent, MihomoIcons.Link2)
+        "file" -> Triple("文件", SemanticTone.Emerald, MihomoIcons.FileUp)
+        else -> Triple("文本", SemanticTone.Violet, MihomoIcons.Layers)
     }
+    val typeToneColors = typeTone.resolveColors()
     val dedupCount = (source.rawNodeCount - source.nodeCount).coerceAtLeast(0)
+    val iconShape = RoundedCornerShape(8.dp)
 
     MihomoSurfaceCard(
         modifier = Modifier.fillMaxWidth(),
@@ -672,8 +1161,24 @@ private fun SubscriptionSourceCard(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(iconShape)
+                    .background(typeToneColors.background, iconShape)
+                    .border(1.dp, typeToneColors.border, iconShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = typeIcon,
+                    contentDescription = null,
+                    tint = typeToneColors.foreground,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -711,35 +1216,33 @@ private fun SubscriptionSourceCard(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            Text(
+                text = "${source.nodeCount} 节点",
+                color = colors.textSecondary,
+                style = MihomoTextStyles.tabularSmall,
+                modifier = Modifier.align(Alignment.CenterVertically),
+            )
+            if (dedupCount > 0) {
                 Text(
-                    text = "${source.nodeCount} 节点",
-                    color = colors.textSecondary,
+                    text = "去重 $dedupCount",
+                    color = colors.emerald,
                     style = MihomoTextStyles.tabularSmall,
+                    modifier = Modifier.align(Alignment.CenterVertically),
                 )
-                if (dedupCount > 0) {
-                    Text(
-                        text = "去重 $dedupCount",
-                        color = colors.emerald,
-                        style = MihomoTextStyles.tabularSmall,
-                    )
-                }
-                val formattedTime = formatIsoTimeCompact(source.lastUpdated)
-                if (formattedTime.isNotEmpty()) {
-                    Text(
-                        text = "更新于 $formattedTime",
-                        color = colors.textMuted,
-                        style = MihomoTextStyles.tabularSmall,
-                    )
-                }
+            }
+            val formattedTime = formatIsoTimeCompact(source.lastUpdated)
+            if (formattedTime.isNotEmpty()) {
+                Text(
+                    text = "更新于 $formattedTime",
+                    color = colors.textMuted,
+                    style = MihomoTextStyles.tabularSmall,
+                    modifier = Modifier.align(Alignment.CenterVertically),
+                )
             }
         }
 
@@ -762,7 +1265,7 @@ private fun SubscriptionSourceCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (source.type == "url") {
+            if (normalizedType == "url") {
                 MihomoButton(
                     text = "刷新订阅",
                     onClick = onRefresh,
@@ -772,8 +1275,25 @@ private fun SubscriptionSourceCard(
                     compact = true,
                     modifier = Modifier.weight(1f),
                 )
+                if (source.url.isNotBlank()) {
+                    MihomoIconButton(
+                        icon = MihomoIcons.Copy,
+                        contentDescription = "复制订阅链接",
+                        onClick = onCopyUrl,
+                        enabled = !busy,
+                        size = 32.dp,
+                        iconSize = 14.dp,
+                    )
+                }
             } else {
-                Spacer(modifier = Modifier.weight(1f))
+                Text(
+                    text = if (normalizedType == "file") "本地配置文件源" else "本地文本导入源",
+                    color = colors.textMuted,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
             }
 
             MihomoButton(
@@ -793,6 +1313,11 @@ private fun readClipboard(context: Context): String? {
     val clip = cm.primaryClip ?: return null
     if (clip.itemCount <= 0) return null
     return clip.getItemAt(0)?.coerceToText(context)?.toString()
+}
+
+private fun copyToClipboard(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
 }
 
 private fun readSubscriptionFile(context: Context, uri: Uri): Pair<String, String>? {

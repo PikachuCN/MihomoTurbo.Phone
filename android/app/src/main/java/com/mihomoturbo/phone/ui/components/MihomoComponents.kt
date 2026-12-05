@@ -609,7 +609,7 @@ fun MihomoTextField(
         ) {
             Box(
                 modifier = Modifier.weight(1f),
-                contentAlignment = Alignment.CenterStart,
+                contentAlignment = if (singleLine) Alignment.CenterStart else Alignment.TopStart,
             ) {
                 if (value.isEmpty() && placeholder.isNotEmpty()) {
                     Text(

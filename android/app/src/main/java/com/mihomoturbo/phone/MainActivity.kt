@@ -77,6 +77,7 @@ import com.mihomoturbo.phone.ui.diagnostics.DiagnosticsScreen
 import com.mihomoturbo.phone.ui.icons.MihomoIcons
 import com.mihomoturbo.phone.ui.proxy.ProxyScreen
 import com.mihomoturbo.phone.ui.settings.SettingsScreen
+import com.mihomoturbo.phone.ui.subscriptions.SubscriptionTab
 import com.mihomoturbo.phone.ui.subscriptions.SubscriptionsScreen
 import com.mihomoturbo.phone.ui.theme.MihomoSkinBackdrop
 import com.mihomoturbo.phone.ui.theme.MihomoTextStyles
@@ -233,6 +234,7 @@ private fun MihomoMainShell(
         runCatching { MainTab.valueOf(selectedTabName) }.getOrDefault(MainTab.PROXY)
     }
     var requestedProxyGroup by rememberSaveable { mutableStateOf<String?>(null) }
+    var requestedSubTabName by rememberSaveable { mutableStateOf<String?>(null) }
 
     val enabledVpnCount = remember(uiState.vpns) { uiState.vpns.count { it.enabled } }
     val vpnAuthNeeded = remember(uiState.vpns) {
@@ -296,7 +298,10 @@ private fun MihomoMainShell(
                             requestedGroupName = requestedProxyGroup,
                             onConsumedRequestedGroup = { requestedProxyGroup = null },
                             onRequestVpnPermission = onRequestVpnPermission,
-                            onOpenSubscriptions = { selectedTabName = MainTab.SUBSCRIPTIONS.name },
+                            onOpenSubscriptions = {
+                                requestedSubTabName = SubscriptionTab.IMPORT.name
+                                selectedTabName = MainTab.SUBSCRIPTIONS.name
+                            },
                             onOpenVpnCenter = { selectedTabName = MainTab.VPN.name },
                         )
                     }
@@ -313,9 +318,16 @@ private fun MihomoMainShell(
                     }
 
                     MainTab.SUBSCRIPTIONS -> {
+                        val requestedSubTab = remember(requestedSubTabName) {
+                            requestedSubTabName?.let { name ->
+                                SubscriptionTab.entries.firstOrNull { it.name == name }
+                            }
+                        }
                         SubscriptionsScreen(
                             uiState = uiState,
                             stateHolder = stateHolder,
+                            requestedTab = requestedSubTab,
+                            onConsumedRequestedTab = { requestedSubTabName = null },
                         )
                     }
 
