@@ -26,6 +26,7 @@ import (
 
 	"mihomoturbo-phone/core/diagnostics"
 	"mihomoturbo-phone/core/model"
+	"mihomoturbo-phone/core/proxycore"
 	"mihomoturbo-phone/core/vpn"
 )
 
@@ -200,7 +201,31 @@ rules:
 		"strategy":         "subscription",
 		"templateSourceId": sub1ID,
 	})
-	mustDispatch(t, app, "set_group_strategy", map[string]any{"strategy": "smart"})
+	for _, builtinStrat := range []string{
+		model.GroupStrategyFineGrained,
+		model.GroupStrategyOverseasOnly,
+		model.GroupStrategyMinimal,
+		model.GroupStrategySmart,
+	} {
+		stratRaw := mustDispatch(t, app, "set_group_strategy", map[string]any{"strategy": builtinStrat})
+		var stratResp struct {
+			Config model.MobileConfig `json:"config"`
+		}
+		if err := json.Unmarshal(stratRaw, &stratResp); err != nil {
+			t.Fatalf("unmarshal set_group_strategy(%s): %v", builtinStrat, err)
+		}
+		if stratResp.Config.GroupStrategy != builtinStrat {
+			t.Fatalf("set_group_strategy(%s) persisted %q", builtinStrat, stratResp.Config.GroupStrategy)
+		}
+		groupsRaw := mustDispatch(t, app, "list_groups", nil)
+		var groups []model.ProxyGroupView
+		if err := json.Unmarshal(groupsRaw, &groups); err != nil {
+			t.Fatalf("unmarshal list_groups(%s): %v", builtinStrat, err)
+		}
+		if len(groups) == 0 || groups[0].Name != proxycore.GroupNameMain {
+			t.Fatalf("list_groups(%s) missing primary group: %+v", builtinStrat, groups)
+		}
+	}
 
 	// 4. VPN Center RPCs
 	wgPrivBytes := make([]byte, 32)

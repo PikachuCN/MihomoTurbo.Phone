@@ -1192,8 +1192,8 @@ func (a *App) handleSetGroupStrategy(payloadJSON string) (map[string]any, error)
 		return nil, err
 	}
 	strategy := strings.ToLower(strings.TrimSpace(req.Strategy))
-	if strategy != "smart" && strategy != "subscription" {
-		return nil, fmt.Errorf("不支持的分组策略: %q（仅支持 smart 或 subscription）", req.Strategy)
+	if !model.IsValidGroupStrategy(strategy) {
+		return nil, fmt.Errorf("不支持的分组策略: %q（仅支持 smart、fine_grained、overseas_only、minimal 或 subscription）", req.Strategy)
 	}
 
 	a.mu.RLock()
@@ -1202,7 +1202,7 @@ func (a *App) handleSetGroupStrategy(payloadJSON string) (map[string]any, error)
 	a.mu.RUnlock()
 
 	tplID := strings.TrimSpace(req.TemplateSourceID)
-	if strategy == "subscription" {
+	if strategy == model.GroupStrategySubscription {
 		if tplID != "" {
 			if _, ok := st.GetTemplate(tplID); !ok {
 				return nil, fmt.Errorf("未找到订阅源 %q 对应的分组模板", tplID)
@@ -1214,7 +1214,7 @@ func (a *App) handleSetGroupStrategy(payloadJSON string) (map[string]any, error)
 
 	updatedCfg, err := st.UpdateConfig(func(cfg *model.MobileConfig) error {
 		cfg.GroupStrategy = strategy
-		if strategy == "subscription" {
+		if strategy == model.GroupStrategySubscription {
 			cfg.GroupTemplateSourceID = tplID
 		} else if req.TemplateSourceID != "" {
 			cfg.GroupTemplateSourceID = tplID

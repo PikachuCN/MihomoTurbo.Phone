@@ -390,3 +390,36 @@ func TestCountryLabelsZeroEmojiAndVPNProtocols(t *testing.T) {
 		t.Fatalf("expected ts alias -> tailscale")
 	}
 }
+
+func TestGroupStrategyValidationAndNormalization(t *testing.T) {
+	valid := []string{
+		GroupStrategySmart,
+		GroupStrategyFineGrained,
+		GroupStrategyOverseasOnly,
+		GroupStrategyMinimal,
+		GroupStrategySubscription,
+	}
+	for _, s := range valid {
+		if !IsValidGroupStrategy(s) {
+			t.Fatalf("expected strategy %q to be valid", s)
+		}
+		if got := NormalizeGroupStrategy(" " + strings.ToUpper(s) + " "); got != s {
+			t.Fatalf("NormalizeGroupStrategy(%q) = %q, want %q", s, got, s)
+		}
+		cfg := DefaultMobileConfig()
+		cfg.GroupStrategy = strings.ToUpper(s)
+		NormalizeMobileConfig(&cfg)
+		if cfg.GroupStrategy != s {
+			t.Fatalf("NormalizeMobileConfig kept %q, want %q", cfg.GroupStrategy, s)
+		}
+	}
+
+	for _, bad := range []string{"", "unknown", "url-test", "global"} {
+		if IsValidGroupStrategy(bad) {
+			t.Fatalf("expected strategy %q to be invalid", bad)
+		}
+		if got := NormalizeGroupStrategy(bad); got != GroupStrategySmart {
+			t.Fatalf("NormalizeGroupStrategy(%q) = %q, want fallback %q", bad, got, GroupStrategySmart)
+		}
+	}
+}

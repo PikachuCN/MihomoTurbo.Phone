@@ -72,6 +72,7 @@ import com.mihomoturbo.phone.ui.components.formatBytes
 import com.mihomoturbo.phone.ui.components.formatMemoryBytes
 import com.mihomoturbo.phone.ui.icons.MihomoIcons
 import com.mihomoturbo.phone.ui.subscriptions.formatIsoTimeCompact
+import com.mihomoturbo.phone.ui.subscriptions.groupStrategySpecOf
 import com.mihomoturbo.phone.ui.theme.DEFAULT_SKIN_ID
 import com.mihomoturbo.phone.ui.theme.MihomoSkins
 import com.mihomoturbo.phone.ui.theme.MihomoTextStyles
@@ -138,6 +139,7 @@ fun SettingsScreen(
     onRequestVpnPermission: (intent: Intent, isReload: Boolean) -> Unit,
     onInstallUpdateApk: (File) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenGroupStrategy: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val colors = MihomoTheme.colors
@@ -296,29 +298,62 @@ fun SettingsScreen(
         ) {
             when (selectedTab) {
                 SettingsTab.PROXY -> {
-                    // 代理模式卡片
+                    // 代理模式与分组策略快捷卡片
                     MihomoSurfaceCard(
                         modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(12.dp),
+                        contentPadding = PaddingValues(0.dp),
                     ) {
-                        MihomoSectionHeader(
-                            title = "代理模式",
-                            subtitle = proxyModeSubtitle,
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                        ) {
+                            MihomoSectionHeader(
+                                title = "代理模式",
+                                subtitle = proxyModeSubtitle,
+                                trailing = {
+                                    MihomoBadge(
+                                        text = proxyModeBadgeLabel,
+                                        tone = proxyModeTone,
+                                        showDot = true,
+                                    )
+                                },
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            MihomoSegmentedControl(
+                                options = ProxyModeOptions,
+                                selectedValue = currentProxyMode,
+                                onSelect = { stateHolder.setMode(it) },
+                                equalWidth = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        MihomoHairlineDivider()
+
+                        val activeStrategySpec = groupStrategySpecOf(config.groupStrategy)
+                        MihomoSettingRow(
+                            title = "分组与分流策略",
+                            subtitle = activeStrategySpec.summary,
+                            leadingIcon = MihomoIcons.Layers,
+                            leadingTint = colors.accent,
+                            showDivider = false,
+                            onClick = onOpenGroupStrategy,
                             trailing = {
                                 MihomoBadge(
-                                    text = proxyModeBadgeLabel,
-                                    tone = proxyModeTone,
+                                    text = activeStrategySpec.shortLabel,
+                                    tone = activeStrategySpec.badgeTone,
                                     showDot = true,
                                 )
+                                Icon(
+                                    imageVector = MihomoIcons.ChevronRight,
+                                    contentDescription = null,
+                                    tint = colors.textMuted,
+                                    modifier = Modifier
+                                        .padding(start = 2.dp)
+                                        .size(16.dp),
+                                )
                             },
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        MihomoSegmentedControl(
-                            options = ProxyModeOptions,
-                            selectedValue = currentProxyMode,
-                            onSelect = { stateHolder.setMode(it) },
-                            equalWidth = true,
-                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
 

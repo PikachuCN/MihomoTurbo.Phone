@@ -69,6 +69,7 @@ import com.mihomoturbo.phone.core.VaultKeyResult
 import com.mihomoturbo.phone.core.call
 import com.mihomoturbo.phone.ui.components.cleanNodeDisplayName
 import com.mihomoturbo.phone.ui.diagnostics.evaluatePresetRouteHealth
+import com.mihomoturbo.phone.ui.subscriptions.groupStrategySpecOf
 import com.mihomoturbo.phone.ui.theme.GLASS_PRESET_CUSTOM
 import com.mihomoturbo.phone.ui.theme.MAX_CARD_RADIUS_DP
 import com.mihomoturbo.phone.ui.theme.MAX_GLASS_TRANSPARENCY
@@ -1345,7 +1346,8 @@ class AppStateHolder(
     }
 
     /**
-     * 切换策略组生成策略："smart"（纯手动智能地区分组）或 "subscription"（保留订阅原分组）。
+     * 切换策略组生成策略：4 套纯手动内置策略（smart / fine_grained / overseas_only / minimal）
+     * 或 subscription（保留订阅原分组）。
      */
     fun setGroupStrategy(strategy: String, templateSourceId: String = "") {
         scope.launch {
@@ -1364,8 +1366,9 @@ class AppStateHolder(
                         )
                     }
                     refreshGroupsInternal()
+                    refreshDiagTargetsInternal()
                     serviceController.syncTile()
-                    val label = if (res.config.groupStrategy == "subscription") "订阅原始分组" else "智能手动分组"
+                    val label = groupStrategySpecOf(res.config.groupStrategy).title
                     showToast("已切换至$label")
                 },
                 onFailure = { err ->

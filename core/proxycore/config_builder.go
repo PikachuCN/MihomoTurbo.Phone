@@ -33,6 +33,16 @@ const (
 	GroupNameAI = "AI 专用"
 	// GroupNameStreaming is the dedicated manual select group for streaming services.
 	GroupNameStreaming = "流媒体解锁"
+	// GroupNameDevGoogle is the dedicated manual select group for international dev tools and Google services.
+	GroupNameDevGoogle = "国际开发与谷歌"
+	// GroupNameSocial is the dedicated manual select group for overseas social and messaging platforms.
+	GroupNameSocial = "海外社交"
+	// GroupNameAppleMicrosoft is the dedicated manual select group for Apple and Microsoft cloud services.
+	GroupNameAppleMicrosoft = "苹果与微软"
+	// GroupNameDomestic is the dedicated manual select group for domestic CN websites and IPs.
+	GroupNameDomestic = "国内直连"
+	// GroupNameFallback is the dedicated manual select group for final MATCH catch-all traffic.
+	GroupNameFallback = "漏网之鱼"
 	// DefaultHomeDir is the default isolated runtime home directory for embedded Mihomo.
 	DefaultHomeDir = "./data/mihomo"
 	// DefaultTestURL is the default lightweight HTTP 204 endpoint for proxy RTT checks.
@@ -136,7 +146,7 @@ type ProxyRuntimeMeta struct {
 type BuiltConfig struct {
 	YAML                string
 	ConfigSourceActive  string // "all_nodes" or "vpn_only"
-	GroupStrategyActive string // "smart" or "subscription"
+	GroupStrategyActive string // "smart", "fine_grained", "overseas_only", "minimal", or "subscription"
 	GroupTemplateName   string
 	ActiveProfileLabel  string
 	ProxyCount          int
@@ -264,7 +274,8 @@ func HomeDir() string {
 //   - Android VpnService TUN FD take-over when input.TunFD > 0 (gVisor stack, auto-route=false, dns-hijack).
 //   - Pure local MixedPort proxy mode when input.TunFD <= 0.
 //   - VPN-only standalone mode when no subscription nodes are enabled but >= 1 VPN profile is enabled.
-//   - Dual grouping strategy: "smart" (pure manual select, zero emojis) and "subscription" (preserves template).
+//   - Five grouping strategies: 4 built-in pure manual select presets ("smart", "fine_grained",
+//     "overseas_only", "minimal") plus "subscription" (preserves YAML template).
 func BuildRuntimeConfig(input BuildInput) (BuiltConfig, error) {
 	cfg := model.CloneMobileConfig(input.Config)
 	model.NormalizeMobileConfig(&cfg)
@@ -353,13 +364,18 @@ func BuildRuntimeConfig(input BuildInput) (BuiltConfig, error) {
 			}
 		}
 
-		if strategyActive != "subscription" {
+		if strategyActive != model.GroupStrategySubscription {
+			builtinStrategy := cfg.GroupStrategy
+			if builtinStrategy == model.GroupStrategySubscription || !model.IsValidGroupStrategy(builtinStrategy) {
+				builtinStrategy = model.GroupStrategySmart
+			}
 			var err error
-			proxies, groups, proxyMeta, hasAIGroup, hasStreamGroup, err = buildSmartManualConfig(enabledNodes, input.RealSpeeds)
+			proxies, groups, proxyMeta, err = buildBuiltinManualConfig(builtinStrategy, enabledNodes, input.RealSpeeds)
 			if err != nil {
 				return BuiltConfig{}, err
 			}
 			sourceActive = "all_nodes"
+			strategyActive = builtinStrategy
 
 			if len(enabledVPNs) > 0 {
 				proxies, groups, proxyMeta, compiledVPNs = appendVPNOutboundsToConfig(proxies, groups, proxyMeta, enabledVPNs, GroupNameMain)
@@ -370,8 +386,9 @@ func BuildRuntimeConfig(input BuildInput) (BuiltConfig, error) {
 				return BuiltConfig{}, err
 			}
 
-			rules = buildOfflineSafeRules(hasAIGroup, hasStreamGroup, input.HasVerifiedGeoIP, cfg.BypassLan)
-			hasGeoIPRule = input.HasVerifiedGeoIP
+			flags := detectStrategyGroupFlags(groups)
+			rules = buildStrategyRules(builtinStrategy, flags, input.HasVerifiedGeoIP, cfg.BypassLan)
+			hasGeoIPRule = input.HasVerifiedGeoIP && containsGeoIPRule(rules)
 		}
 	}
 
@@ -506,21 +523,7 @@ func BuildRuntimeConfig(input BuildInput) (BuiltConfig, error) {
 		defaultMain = groups[0].Proxies[0]
 	}
 
-	profileLabel := fmt.Sprintf("智能分组 (%d 节点)", len(proxies))
-	if sourceActive == "vpn_only" {
-		profileLabel = fmt.Sprintf("VPN 独立模式 (%d 条隧道)", vpnCount)
-	} else {
-		if strategyActive == "subscription" {
-			lbl := strings.TrimSpace(templateName)
-			if lbl == "" {
-				lbl = "订阅模板"
-			}
-			profileLabel = fmt.Sprintf("订阅原分组 · %s (%d 节点)", lbl, len(proxies))
-		}
-		if vpnCount > 0 {
-			profileLabel = fmt.Sprintf("%s · %d VPN", profileLabel, vpnCount)
-		}
-	}
+	profileLabel := formatActiveProfileLabel(sourceActive, strategyActive, templateName, len(proxies), vpnCount)
 
 	return BuiltConfig{
 		YAML:                string(yamlBytes),
@@ -546,23 +549,83 @@ func BuildRuntimeConfig(input BuildInput) (BuiltConfig, error) {
 	}, nil
 }
 
+func formatActiveProfileLabel(sourceActive, strategyActive, templateName string, proxyCount, vpnCount int) string {
+	if sourceActive == "vpn_only" {
+		return fmt.Sprintf("VPN 独立模式 (%d 条隧道)", vpnCount)
+	}
+	var label string
+	switch strategyActive {
+	case model.GroupStrategySubscription:
+		lbl := strings.TrimSpace(templateName)
+		if lbl == "" {
+			lbl = "订阅模板"
+		}
+		label = fmt.Sprintf("订阅原分组 · %s (%d 节点)", lbl, proxyCount)
+	case model.GroupStrategyFineGrained:
+		label = fmt.Sprintf("精细场景 (%d 节点)", proxyCount)
+	case model.GroupStrategyOverseasOnly:
+		label = fmt.Sprintf("仅代理海外 (%d 节点)", proxyCount)
+	case model.GroupStrategyMinimal:
+		label = fmt.Sprintf("精简分流 (%d 节点)", proxyCount)
+	default:
+		label = fmt.Sprintf("智能分流 (%d 节点)", proxyCount)
+	}
+	if vpnCount > 0 {
+		label = fmt.Sprintf("%s · %d VPN", label, vpnCount)
+	}
+	return label
+}
+
+func reserveBuiltinGroupNames(used map[string]struct{}) {
+	for reserved := range mihomoReservedTargets {
+		used[reserved] = struct{}{}
+	}
+	used[GroupNameMain] = struct{}{}
+	used[GroupNameVPN] = struct{}{}
+	used[GroupNameAI] = struct{}{}
+	used[GroupNameStreaming] = struct{}{}
+	used[GroupNameDevGoogle] = struct{}{}
+	used[GroupNameSocial] = struct{}{}
+	used[GroupNameAppleMicrosoft] = struct{}{}
+	used[GroupNameDomestic] = struct{}{}
+	used[GroupNameFallback] = struct{}{}
+}
+
+func detectStrategyGroupFlags(groups []runtimeProxyGroup) strategyGroupFlags {
+	var flags strategyGroupFlags
+	for _, g := range groups {
+		switch g.Name {
+		case GroupNameAI:
+			flags.HasAI = true
+		case GroupNameStreaming:
+			flags.HasStreaming = true
+		case GroupNameDevGoogle:
+			flags.HasDevGoogle = true
+		case GroupNameSocial:
+			flags.HasSocial = true
+		case GroupNameAppleMicrosoft:
+			flags.HasAppleMicrosoft = true
+		case GroupNameDomestic:
+			flags.HasDomestic = true
+		case GroupNameFallback:
+			flags.HasFallback = true
+		}
+	}
+	return flags
+}
+
 type localProxyEntry struct {
 	name string
 	meta ProxyRuntimeMeta
 }
 
-func buildSmartManualConfig(
+func buildBuiltinManualConfig(
+	strategy string,
 	enabledNodes []model.ProxyNode,
 	realSpeeds map[string]model.RealSpeedRecord,
-) ([]map[string]any, []runtimeProxyGroup, map[string]ProxyRuntimeMeta, bool, bool, error) {
-	usedNames := make(map[string]struct{}, len(enabledNodes)+16)
-	for reserved := range mihomoReservedTargets {
-		usedNames[reserved] = struct{}{}
-	}
-	usedNames[GroupNameMain] = struct{}{}
-	usedNames[GroupNameVPN] = struct{}{}
-	usedNames[GroupNameAI] = struct{}{}
-	usedNames[GroupNameStreaming] = struct{}{}
+) ([]map[string]any, []runtimeProxyGroup, map[string]ProxyRuntimeMeta, error) {
+	usedNames := make(map[string]struct{}, len(enabledNodes)+24)
+	reserveBuiltinGroupNames(usedNames)
 
 	proxies := make([]map[string]any, 0, len(enabledNodes))
 	entries := make([]localProxyEntry, 0, len(enabledNodes))
@@ -586,14 +649,21 @@ func buildSmartManualConfig(
 	}
 
 	if len(proxies) == 0 {
-		return nil, nil, nil, false, false, errors.New("没有符合 Mihomo 格式的有效代理节点")
+		return nil, nil, nil, errors.New("没有符合 Mihomo 格式的有效代理节点")
 	}
 
-	groups, hasAI, hasStream := buildManualSelectGroups(entries, usedNames)
-	return proxies, groups, metaMap, hasAI, hasStream, nil
+	groups := buildManualSelectGroupsForStrategy(strategy, entries, usedNames)
+	return proxies, groups, metaMap, nil
 }
 
-func buildManualSelectGroups(entries []localProxyEntry, usedNames map[string]struct{}) ([]runtimeProxyGroup, bool, bool) {
+// buildManualSelectGroupsForStrategy builds a strictly acyclic 3-layer pure manual select DAG:
+// Layer 1 (scenarios & catch-all) -> Layer 2 (节点选择 / VPN 出口) -> Layer 3 (regional groups & leaf nodes).
+func buildManualSelectGroupsForStrategy(
+	strategy string,
+	entries []localProxyEntry,
+	usedNames map[string]struct{},
+) []runtimeProxyGroup {
+	norm := model.NormalizeGroupStrategy(strategy)
 	allNames := make([]string, 0, len(entries))
 	for _, e := range entries {
 		allNames = append(allNames, e.name)
@@ -627,6 +697,7 @@ func buildManualSelectGroups(entries []localProxyEntry, usedNames map[string]str
 
 	var countryGroups []runtimeProxyGroup
 	var countryGroupNames []string
+	var aiCountryGroupNames []string
 	for _, cc := range codes {
 		members := byCountry[cc]
 		names := make([]string, 0, len(members))
@@ -642,6 +713,9 @@ func buildManualSelectGroups(entries []localProxyEntry, usedNames map[string]str
 		}
 		gName = ensureUniqueName(gName, usedNames)
 		countryGroupNames = append(countryGroupNames, gName)
+		if cc != "CN" && cc != "HK" && cc != "MO" {
+			aiCountryGroupNames = append(aiCountryGroupNames, gName)
+		}
 		countryGroups = append(countryGroups, runtimeProxyGroup{
 			Name:    gName,
 			Type:    "select",
@@ -649,65 +723,100 @@ func buildManualSelectGroups(entries []localProxyEntry, usedNames map[string]str
 		})
 	}
 
-	var secondaryGroups []runtimeProxyGroup
-	var functionalNames []string
+	// Primary group contains only leaf proxies + regional groups (never references scenario groups,
+	// guaranteeing a clean acyclic DAG when scenario groups delegate to 节点选择).
+	mainRefs := appendUniqueStrings(nil, allNames...)
+	mainRefs = appendUniqueStrings(mainRefs, countryGroupNames...)
+	if len(mainRefs) == 0 {
+		mainRefs = []string{"DIRECT"}
+	}
 
-	// AI 专用 (pure manual select, prefer non-CN/HK/MO nodes)
-	aiMembers := make([]string, 0, len(entries))
-	for _, e := range entries {
-		cc := model.NormalizeCountryCode(e.meta.CountryCode)
-		if cc != "CN" && cc != "HK" && cc != "MO" {
-			aiMembers = append(aiMembers, e.name)
+	// Helper builders for scenario/catch-all pure manual select groups.
+	makeAIGroup := func() runtimeProxyGroup {
+		aiNodes := make([]string, 0, len(entries))
+		for _, e := range entries {
+			cc := model.NormalizeCountryCode(e.meta.CountryCode)
+			if cc != "CN" && cc != "HK" && cc != "MO" {
+				aiNodes = append(aiNodes, e.name)
+			}
 		}
-	}
-	if len(aiMembers) == 0 {
-		aiMembers = append(aiMembers, allNames...)
-	}
-	hasAI := len(aiMembers) > 0
-	if hasAI {
-		functionalNames = append(functionalNames, GroupNameAI)
-		secondaryGroups = append(secondaryGroups, runtimeProxyGroup{
+		var refs []string
+		if len(aiNodes) > 0 {
+			refs = appendUniqueStrings(refs, aiNodes...)
+			refs = appendUniqueStrings(refs, aiCountryGroupNames...)
+		} else {
+			refs = appendUniqueStrings(refs, allNames...)
+			refs = appendUniqueStrings(refs, countryGroupNames...)
+		}
+		refs = appendUniqueStrings(refs, GroupNameMain)
+		return runtimeProxyGroup{
 			Name:    GroupNameAI,
 			Type:    "select",
-			Proxies: aiMembers,
-		})
+			Proxies: refs,
+		}
 	}
 
-	// 流媒体解锁 (pure manual select)
-	streamMembers := append([]string(nil), allNames...)
-	hasStream := len(streamMembers) > 0
-	if hasStream {
-		functionalNames = append(functionalNames, GroupNameStreaming)
-		secondaryGroups = append(secondaryGroups, runtimeProxyGroup{
-			Name:    GroupNameStreaming,
+	makeLinkedProxyGroup := func(name string) runtimeProxyGroup {
+		refs := []string{GroupNameMain}
+		refs = appendUniqueStrings(refs, countryGroupNames...)
+		refs = appendUniqueStrings(refs, allNames...)
+		refs = appendUniqueStrings(refs, "DIRECT")
+		return runtimeProxyGroup{
+			Name:    name,
 			Type:    "select",
-			Proxies: streamMembers,
-		})
+			Proxies: refs,
+		}
 	}
 
-	mainRefs := make([]string, 0, len(allNames)+len(countryGroupNames)+len(functionalNames)+1)
-	seenRef := make(map[string]struct{}, len(allNames)+16)
-	addMainRef := func(ref string) {
-		if ref == "" {
-			return
+	makeDirectFirstGroup := func(name string, includeLeafNodes bool) runtimeProxyGroup {
+		refs := []string{"DIRECT", GroupNameMain}
+		refs = appendUniqueStrings(refs, countryGroupNames...)
+		if includeLeafNodes {
+			refs = appendUniqueStrings(refs, allNames...)
 		}
-		if _, dup := seenRef[ref]; dup {
-			return
+		return runtimeProxyGroup{
+			Name:    name,
+			Type:    "select",
+			Proxies: refs,
 		}
-		seenRef[ref] = struct{}{}
-		mainRefs = append(mainRefs, ref)
 	}
-	for _, n := range allNames {
-		addMainRef(n)
+
+	makeFallbackGroup := func() runtimeProxyGroup {
+		refs := []string{GroupNameMain, "DIRECT"}
+		refs = appendUniqueStrings(refs, countryGroupNames...)
+		refs = appendUniqueStrings(refs, allNames...)
+		return runtimeProxyGroup{
+			Name:    GroupNameFallback,
+			Type:    "select",
+			Proxies: refs,
+		}
 	}
-	for _, cg := range countryGroupNames {
-		addMainRef(cg)
-	}
-	for _, fg := range functionalNames {
-		addMainRef(fg)
-	}
-	if len(mainRefs) == 0 {
-		addMainRef("DIRECT")
+
+	var secondaryGroups []runtimeProxyGroup
+	switch norm {
+	case model.GroupStrategyMinimal:
+		// Primary + regional groups only (minimal chips in ProxyScreen).
+	case model.GroupStrategyOverseasOnly:
+		secondaryGroups = append(secondaryGroups,
+			makeAIGroup(),
+			makeLinkedProxyGroup(GroupNameStreaming),
+		)
+	case model.GroupStrategyFineGrained:
+		secondaryGroups = append(secondaryGroups,
+			makeAIGroup(),
+			makeLinkedProxyGroup(GroupNameStreaming),
+			makeLinkedProxyGroup(GroupNameDevGoogle),
+			makeLinkedProxyGroup(GroupNameSocial),
+			makeDirectFirstGroup(GroupNameAppleMicrosoft, true),
+			makeDirectFirstGroup(GroupNameDomestic, false),
+			makeFallbackGroup(),
+		)
+	default: // model.GroupStrategySmart
+		secondaryGroups = append(secondaryGroups,
+			makeAIGroup(),
+			makeLinkedProxyGroup(GroupNameStreaming),
+			makeFallbackGroup(),
+		)
 	}
 
 	groups := make([]runtimeProxyGroup, 0, 1+len(secondaryGroups)+len(countryGroups))
@@ -718,7 +827,7 @@ func buildManualSelectGroups(entries []localProxyEntry, usedNames map[string]str
 	})
 	groups = append(groups, secondaryGroups...)
 	groups = append(groups, countryGroups...)
-	return groups, hasAI, hasStream
+	return groups
 }
 
 func selectActiveSubscriptionTemplate(
@@ -1510,90 +1619,6 @@ func offlineSafeLANRules(bypassLan bool) []string {
 	}
 }
 
-func buildOfflineSafeRules(hasAIGroup, hasStreamingGroup, hasVerifiedGeoIP, bypassLan bool) []string {
-	rules := offlineSafeLANRules(bypassLan)
-
-	if hasAIGroup {
-		rules = append(rules,
-			"DOMAIN-SUFFIX,openai.com,"+GroupNameAI,
-			"DOMAIN-SUFFIX,chatgpt.com,"+GroupNameAI,
-			"DOMAIN-SUFFIX,oaistatic.com,"+GroupNameAI,
-			"DOMAIN-SUFFIX,oaiusercontent.com,"+GroupNameAI,
-			"DOMAIN-SUFFIX,anthropic.com,"+GroupNameAI,
-			"DOMAIN-SUFFIX,claude.ai,"+GroupNameAI,
-			"DOMAIN-SUFFIX,claude.com,"+GroupNameAI,
-			"DOMAIN-SUFFIX,gemini.google.com,"+GroupNameAI,
-			"DOMAIN-SUFFIX,generativelanguage.googleapis.com,"+GroupNameAI,
-			"DOMAIN-SUFFIX,aistudio.google.com,"+GroupNameAI,
-			"DOMAIN-SUFFIX,deepmind.com,"+GroupNameAI,
-			"DOMAIN-SUFFIX,perplexity.ai,"+GroupNameAI,
-			"DOMAIN-SUFFIX,copilot.microsoft.com,"+GroupNameAI,
-			"DOMAIN-SUFFIX,x.ai,"+GroupNameAI,
-			"DOMAIN-SUFFIX,grok.com,"+GroupNameAI,
-			"DOMAIN-SUFFIX,cursor.sh,"+GroupNameAI,
-			"DOMAIN-SUFFIX,cursor.com,"+GroupNameAI,
-		)
-	}
-
-	if hasStreamingGroup {
-		rules = append(rules,
-			"DOMAIN-SUFFIX,netflix.com,"+GroupNameStreaming,
-			"DOMAIN-SUFFIX,netflix.net,"+GroupNameStreaming,
-			"DOMAIN-SUFFIX,nflxvideo.net,"+GroupNameStreaming,
-			"DOMAIN-SUFFIX,nflxso.net,"+GroupNameStreaming,
-			"DOMAIN-SUFFIX,disneyplus.com,"+GroupNameStreaming,
-			"DOMAIN-SUFFIX,disney-plus.net,"+GroupNameStreaming,
-			"DOMAIN-SUFFIX,bamgrid.com,"+GroupNameStreaming,
-			"DOMAIN-SUFFIX,youtube.com,"+GroupNameStreaming,
-			"DOMAIN-SUFFIX,googlevideo.com,"+GroupNameStreaming,
-			"DOMAIN-SUFFIX,ytimg.com,"+GroupNameStreaming,
-			"DOMAIN-SUFFIX,youtu.be,"+GroupNameStreaming,
-			"DOMAIN-SUFFIX,tiktok.com,"+GroupNameStreaming,
-			"DOMAIN-SUFFIX,tiktokv.com,"+GroupNameStreaming,
-			"DOMAIN-SUFFIX,spotify.com,"+GroupNameStreaming,
-			"DOMAIN-SUFFIX,scdn.co,"+GroupNameStreaming,
-		)
-	}
-
-	rules = append(rules,
-		"DOMAIN-SUFFIX,cn,DIRECT",
-		"DOMAIN-SUFFIX,baidu.com,DIRECT",
-		"DOMAIN-SUFFIX,bdstatic.com,DIRECT",
-		"DOMAIN-SUFFIX,qq.com,DIRECT",
-		"DOMAIN-SUFFIX,weixin.qq.com,DIRECT",
-		"DOMAIN-SUFFIX,wechat.com,DIRECT",
-		"DOMAIN-SUFFIX,tencent.com,DIRECT",
-		"DOMAIN-SUFFIX,taobao.com,DIRECT",
-		"DOMAIN-SUFFIX,tmall.com,DIRECT",
-		"DOMAIN-SUFFIX,alicdn.com,DIRECT",
-		"DOMAIN-SUFFIX,aliyun.com,DIRECT",
-		"DOMAIN-SUFFIX,alidns.com,DIRECT",
-		"DOMAIN-SUFFIX,alipay.com,DIRECT",
-		"DOMAIN-SUFFIX,jd.com,DIRECT",
-		"DOMAIN-SUFFIX,bilibili.com,DIRECT",
-		"DOMAIN-SUFFIX,hdslb.com,DIRECT",
-		"DOMAIN-SUFFIX,zhihu.com,DIRECT",
-		"DOMAIN-SUFFIX,douyin.com,DIRECT",
-		"DOMAIN-SUFFIX,toutiao.com,DIRECT",
-		"DOMAIN-SUFFIX,weibo.com,DIRECT",
-		"DOMAIN-SUFFIX,163.com,DIRECT",
-		"DOMAIN-SUFFIX,126.com,DIRECT",
-		"DOMAIN-SUFFIX,meituan.com,DIRECT",
-		"DOMAIN-SUFFIX,xiaomi.com,DIRECT",
-		"DOMAIN-SUFFIX,mi.com,DIRECT",
-		"DOMAIN-SUFFIX,huawei.com,DIRECT",
-		"DOMAIN-SUFFIX,doh.pub,DIRECT",
-		"DOMAIN-SUFFIX,dns.pub,DIRECT",
-	)
-
-	if hasVerifiedGeoIP {
-		rules = append(rules, "GEOIP,CN,DIRECT,no-resolve")
-	}
-
-	rules = append(rules, "MATCH,"+GroupNameMain)
-	return rules
-}
-
 func buildDirectRuntimeMeta(finalName string, n model.ProxyNode, realSpeeds map[string]model.RealSpeedRecord) ProxyRuntimeMeta {
 	cc := model.NormalizeCountryCode(n.NameCountry)
 	if cc == "" {
@@ -1685,14 +1710,8 @@ func buildVPNStandaloneConfig(enabledVPNs []VPNRuntimeItem) (
 	[]compiledVPNEntry,
 	error,
 ) {
-	usedNames := make(map[string]struct{}, len(enabledVPNs)+16)
-	for reserved := range mihomoReservedTargets {
-		usedNames[reserved] = struct{}{}
-	}
-	usedNames[GroupNameMain] = struct{}{}
-	usedNames[GroupNameVPN] = struct{}{}
-	usedNames[GroupNameAI] = struct{}{}
-	usedNames[GroupNameStreaming] = struct{}{}
+	usedNames := make(map[string]struct{}, len(enabledVPNs)+24)
+	reserveBuiltinGroupNames(usedNames)
 
 	proxies := make([]map[string]any, 0, len(enabledVPNs))
 	metaMap := make(map[string]ProxyRuntimeMeta, len(enabledVPNs))
@@ -1756,14 +1775,8 @@ func appendVPNOutboundsToConfig(
 		metaMap = make(map[string]ProxyRuntimeMeta, len(proxies)+len(enabledVPNs))
 	}
 
-	usedNames := make(map[string]struct{}, len(proxies)+len(groups)+len(enabledVPNs)+16)
-	for reserved := range mihomoReservedTargets {
-		usedNames[reserved] = struct{}{}
-	}
-	usedNames[GroupNameMain] = struct{}{}
-	usedNames[GroupNameVPN] = struct{}{}
-	usedNames[GroupNameAI] = struct{}{}
-	usedNames[GroupNameStreaming] = struct{}{}
+	usedNames := make(map[string]struct{}, len(proxies)+len(groups)+len(enabledVPNs)+24)
+	reserveBuiltinGroupNames(usedNames)
 	for _, p := range proxies {
 		if n := strings.TrimSpace(stringValue(p["name"])); n != "" {
 			usedNames[n] = struct{}{}

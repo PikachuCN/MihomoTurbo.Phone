@@ -45,7 +45,42 @@ const (
 	MaxScrimOpacity = 85
 	// MaxGlassTransparency is the maximum configurable card glass transparency percentage.
 	MaxGlassTransparency = 100
+
+	// GroupStrategySmart routes scenario & common overseas domains via proxy,
+	// domestic domains and CN IPs direct, and falls back to manual proxy selection.
+	GroupStrategySmart = "smart"
+	// GroupStrategyFineGrained expands scenario groups (dev/google, social, apple/microsoft, domestic, fallback).
+	GroupStrategyFineGrained = "fine_grained"
+	// GroupStrategyOverseasOnly proxies AI, streaming, and curated overseas domains while defaulting everything else to DIRECT.
+	GroupStrategyOverseasOnly = "overseas_only"
+	// GroupStrategyMinimal exposes only primary + regional groups while still bypassing CN domains and CN IPs.
+	GroupStrategyMinimal = "minimal"
+	// GroupStrategySubscription preserves proxy-groups and offline-safe rules extracted from a YAML subscription template.
+	GroupStrategySubscription = "subscription"
 )
+
+// IsValidGroupStrategy reports whether raw matches one of the 5 supported group strategy identifiers.
+func IsValidGroupStrategy(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case GroupStrategySmart,
+		GroupStrategyFineGrained,
+		GroupStrategyOverseasOnly,
+		GroupStrategyMinimal,
+		GroupStrategySubscription:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeGroupStrategy standardizes a group strategy identifier, falling back to GroupStrategySmart.
+func NormalizeGroupStrategy(raw string) string {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if IsValidGroupStrategy(norm) {
+		return norm
+	}
+	return GroupStrategySmart
+}
 
 // MobileAppearanceConfig holds persistent optical skin, surface material, and radius settings.
 type MobileAppearanceConfig struct {
@@ -137,7 +172,7 @@ type MobileConfig struct {
 	MixedPort             int                    `json:"mixedPort"`                       // default 7890
 	IPv6                  bool                   `json:"ipv6"`                            // default false
 	LogLevel              string                 `json:"logLevel"`                        // "silent", "error", "warning", "info", "debug"
-	GroupStrategy         string                 `json:"groupStrategy"`                   // "smart" (default), "subscription"
+	GroupStrategy         string                 `json:"groupStrategy"`                   // "smart" (default), "fine_grained", "overseas_only", "minimal", "subscription"
 	GroupTemplateSourceID string                 `json:"groupTemplateSourceId,omitempty"` // optional preferred subscription template ID
 	RecordRealSpeedPeak   bool                   `json:"recordRealSpeedPeak"`             // default true
 	LowMemoryMode         bool                   `json:"lowMemoryMode"`                   // default true
@@ -160,7 +195,7 @@ func DefaultMobileConfig() MobileConfig {
 		MixedPort:           DefaultMixedPort,
 		IPv6:                false,
 		LogLevel:            "info",
-		GroupStrategy:       "smart",
+		GroupStrategy:       GroupStrategySmart,
 		RecordRealSpeedPeak: true,
 		LowMemoryMode:       true,
 		MemoryLimitMB:       DefaultMemoryLimitMB,
@@ -225,12 +260,7 @@ func NormalizeMobileConfig(cfg *MobileConfig) {
 		cfg.LogLevel = "info"
 	}
 
-	switch strings.ToLower(strings.TrimSpace(cfg.GroupStrategy)) {
-	case "subscription":
-		cfg.GroupStrategy = "subscription"
-	default:
-		cfg.GroupStrategy = "smart"
-	}
+	cfg.GroupStrategy = NormalizeGroupStrategy(cfg.GroupStrategy)
 	cfg.GroupTemplateSourceID = strings.TrimSpace(cfg.GroupTemplateSourceID)
 
 	if cfg.MemoryLimitMB <= 0 {

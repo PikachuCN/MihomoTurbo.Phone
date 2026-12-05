@@ -105,22 +105,9 @@ private enum class SubImportTab(
     Qr("扫码", MihomoIcons.QrCode),
 }
 
-private data class SmartGroupBadgeSpec(
-    val label: String,
-    val tone: SemanticTone,
-)
-
-private val SmartGroupBadgeSpecs = listOf(
-    SmartGroupBadgeSpec("节点选择", SemanticTone.Accent),
-    SmartGroupBadgeSpec("VPN 出口", SemanticTone.Violet),
-    SmartGroupBadgeSpec("AI 专用", SemanticTone.Emerald),
-    SmartGroupBadgeSpec("流媒体解锁", SemanticTone.Amber),
-    SmartGroupBadgeSpec("中文地区节点", SemanticTone.Neutral),
-)
-
 /**
  * 订阅管理页：顶部固定 3 选项卡分区（订阅列表 / 导入订阅 / 分组策略），
- * 支持 URL、文本/URI/Base64、本地 YAML 文件、二维码扫码导入，以及纯手动防跳 IP 分组策略与订阅源管理。
+ * 支持 URL、文本/URI/Base64、本地 YAML 文件、二维码扫码导入，以及 5 套分组策略管理与分流顺序链路预览。
  */
 @Composable
 fun SubscriptionsScreen(
@@ -194,7 +181,7 @@ fun SubscriptionsScreen(
     }
 
     val isBusy = submitting || uiState.busyAction != null
-    val groupStrategy = if (uiState.config.groupStrategy == "subscription") "subscription" else "smart"
+    val groupStrategy = normalizeGroupStrategy(uiState.config.groupStrategy)
     val selectedTemplateId = uiState.config.groupTemplateSourceId
     val urlSubCount = remember(uiState.subscriptions) {
         uiState.subscriptions.count { it.type == "url" }
@@ -331,10 +318,11 @@ fun SubscriptionsScreen(
                     groupStrategy = groupStrategy,
                     selectedTemplateId = selectedTemplateId,
                     templates = uiState.subTemplates,
+                    geoReady = uiState.geoStatus.ready,
                     isBusy = isBusy,
                     onSelectStrategy = { nextStrategy ->
                         if (nextStrategy != groupStrategy) {
-                            val defaultTemplateId = if (nextStrategy == "subscription") {
+                            val defaultTemplateId = if (nextStrategy == GROUP_STRATEGY_SUBSCRIPTION) {
                                 selectedTemplateId.ifBlank { uiState.subTemplates.firstOrNull()?.sourceId.orEmpty() }
                             } else {
                                 ""
@@ -343,7 +331,7 @@ fun SubscriptionsScreen(
                         }
                     },
                     onSelectTemplate = { sourceId ->
-                        stateHolder.setGroupStrategy("subscription", sourceId)
+                        stateHolder.setGroupStrategy(GROUP_STRATEGY_SUBSCRIPTION, sourceId)
                     },
                     onOpenImportTab = { selectedTabName = SubscriptionTab.IMPORT.name },
                     modifier = Modifier
@@ -538,9 +526,10 @@ private fun SubscriptionSourcesTab(
                             modifier = Modifier.align(Alignment.CenterVertically),
                         )
                     }
+                    val strategySpec = groupStrategySpecOf(groupStrategy)
                     MihomoBadge(
-                        text = if (groupStrategy == "subscription") "原始分组" else "智能手动",
-                        tone = if (groupStrategy == "subscription") SemanticTone.Accent else SemanticTone.Emerald,
+                        text = strategySpec.shortLabel,
+                        tone = strategySpec.badgeTone,
                         showDot = true,
                         modifier = Modifier
                             .align(Alignment.CenterVertically)
@@ -880,6 +869,7 @@ private fun SubscriptionStrategyTab(
     groupStrategy: String,
     selectedTemplateId: String,
     templates: List<SubscriptionTemplateSummary>,
+    geoReady: Boolean,
     isBusy: Boolean,
     onSelectStrategy: (String) -> Unit,
     onSelectTemplate: (String) -> Unit,
@@ -887,6 +877,7 @@ private fun SubscriptionStrategyTab(
     modifier: Modifier = Modifier,
 ) {
     val colors = MihomoTheme.colors
+    val activeSpec = groupStrategySpecOf(groupStrategy)
 
     Column(
         modifier = modifier
@@ -894,49 +885,91 @@ private fun SubscriptionStrategyTab(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // 策略模式选择卡片
+        // 策略模式选择卡片（5 套互补预设，内置 4 套均严格纯手动 select 防跳 IP）
         MihomoSurfaceCard(
             modifier = Modifier.fillMaxWidth(),
             contentPadding = PaddingValues(12.dp),
         ) {
             MihomoSectionHeader(
                 title = "节点分组策略",
-                subtitle = "控制代理页策略组与分流规则的编译方式",
+                subtitle = "选择代理页策略组形态与规则分流顺序（内置策略全员纯手动 select 防跳 IP）",
             )
             Spacer(modifier = Modifier.height(10.dp))
 
-            StrategyOptionCard(
-                title = "智能纯手动分组",
-                badgeText = "防跳 IP",
-                badgeTone = SemanticTone.Emerald,
-                description = "自动按中文地区生成纯手动 select 策略组，绝不使用 url-test 自动切换，杜绝出口 IP 漂移触发 AI、流媒体或金融风控。",
-                selected = groupStrategy == "smart",
-                enabled = !isBusy,
-                onClick = { onSelectStrategy("smart") },
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            StrategyOptionCard(
-                title = "订阅原始分组",
-                badgeText = if (templates.isEmpty()) "待导入模板" else "模板 ${templates.size}",
-                badgeTone = if (templates.isEmpty()) SemanticTone.Neutral else SemanticTone.Accent,
-                description = "保留订阅源原有分组与离线安全规则，并自动前置注入已启用的 VPN 内网分流规则与「VPN 出口」。",
-                selected = groupStrategy == "subscription",
-                enabled = !isBusy,
-                onClick = { onSelectStrategy("subscription") },
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                AllGroupStrategySpecs.forEach { spec ->
+                    val isSub = spec.id == GROUP_STRATEGY_SUBSCRIPTION
+                    val badgeText = if (isSub) {
+                        if (templates.isEmpty()) "待导入模板" else "模板 ${templates.size}"
+                    } else {
+                        spec.badgeText
+                    }
+                    val badgeTone = if (isSub) {
+                        if (templates.isEmpty()) SemanticTone.Neutral else SemanticTone.Accent
+                    } else {
+                        spec.badgeTone
+                    }
+                    StrategyOptionCard(
+                        title = spec.title,
+                        badgeText = badgeText,
+                        badgeTone = badgeTone,
+                        description = spec.description,
+                        selected = activeSpec.id == spec.id,
+                        enabled = !isBusy,
+                        onClick = { onSelectStrategy(spec.id) },
+                    )
+                }
+            }
         }
 
-        // 当前策略详情或模板选择卡片
-        if (groupStrategy == "smart") {
+        // 当前策略详情预览或订阅模板选择
+        if (activeSpec.id != GROUP_STRATEGY_SUBSCRIPTION) {
+            // 1. 分流匹配顺序链路卡片
             MihomoSurfaceCard(
                 modifier = Modifier.fillMaxWidth(),
                 contentPadding = PaddingValues(12.dp),
             ) {
                 MihomoSectionHeader(
-                    title = "内置纯手动分组结构",
-                    subtitle = "全部策略组采用手动 select，保障单会话出口一致",
+                    title = "分流匹配顺序",
+                    subtitle = "连接按以下优先级自上而下依次判定",
+                    trailing = {
+                        MihomoBadge(
+                            text = activeSpec.shortLabel,
+                            tone = activeSpec.badgeTone,
+                            showDot = true,
+                        )
+                    },
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    activeSpec.routingSteps.forEachIndexed { idx, step ->
+                        RoutingStepRow(
+                            step = step,
+                            isLast = idx == activeSpec.routingSteps.lastIndex,
+                        )
+                    }
+                }
+
+                if (activeSpec.usesGeoIP && !geoReady) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    MihomoInlineBanner(
+                        text = "当前离线 GeoIP 数据库未就绪，中国 IP (GEOIP,CN) 自动直连暂未生效，请在「设置 -> 内核」联网更新或导入 Country.mmdb。",
+                        tone = SemanticTone.Amber,
+                        icon = MihomoIcons.AlertCircle,
+                        maxLines = 3,
+                    )
+                }
+            }
+
+            // 2. 纯手动策略组结构预览卡片
+            MihomoSurfaceCard(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(12.dp),
+            ) {
+                MihomoSectionHeader(
+                    title = "生成的纯手动策略组",
+                    subtitle = "全部采用手动 select，保障单会话出口 IP 稳定一致",
                 )
                 Spacer(modifier = Modifier.height(10.dp))
 
@@ -945,7 +978,7 @@ private fun SubscriptionStrategyTab(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    SmartGroupBadgeSpecs.forEach { spec ->
+                    activeSpec.groupBadges.forEach { spec ->
                         MihomoBadge(
                             text = spec.label,
                             tone = spec.tone,
@@ -957,7 +990,7 @@ private fun SubscriptionStrategyTab(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 MihomoInlineBanner(
-                    text = "导入或刷新订阅后自动按中文地区归类节点，并前置注入已启用 VPN 的内网分流与「VPN 出口」。",
+                    text = "导入或刷新订阅后自动按中文地区归类节点；若已启用 VPN 隧道，将自动前置注入内网分流与「VPN 出口」。",
                     tone = SemanticTone.Emerald,
                     icon = MihomoIcons.Shield,
                     maxLines = 3,
@@ -976,7 +1009,7 @@ private fun SubscriptionStrategyTab(
 
                 if (templates.isEmpty()) {
                     MihomoInlineBanner(
-                        text = "当前暂无可用订阅策略模板，请先导入或刷新 Clash/Mihomo YAML 格式订阅，暂自动回退至智能分组。",
+                        text = "当前暂无可用订阅策略模板，请先导入或刷新 Clash/Mihomo YAML 格式订阅，暂自动回退至智能分流。",
                         tone = SemanticTone.Amber,
                         icon = MihomoIcons.AlertCircle,
                         actionLabel = "去导入",
@@ -1046,6 +1079,80 @@ private fun SubscriptionStrategyTab(
         }
 
         Spacer(modifier = Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun RoutingStepRow(
+    step: RoutingFlowStep,
+    isLast: Boolean,
+) {
+    val colors = MihomoTheme.colors
+    val stepShape = RoundedCornerShape(8.dp)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(stepShape)
+            .background(colors.insetBg, stepShape)
+            .border(1.dp, colors.border, stepShape)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(top = 1.dp)
+                .size(20.dp)
+                .clip(CircleShape)
+                .background(if (isLast) colors.accentBg else colors.cardBg)
+                .border(
+                    1.dp,
+                    if (isLast) colors.accentBorder else colors.borderStrong,
+                    CircleShape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = step.stepNumber.toString(),
+                color = if (isLast) colors.accent else colors.textSecondary,
+                style = MihomoTextStyles.tabularSmall.copy(
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = step.title,
+                    color = colors.textPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                MihomoBadge(
+                    text = step.actionLabel,
+                    tone = step.actionTone,
+                )
+            }
+            Text(
+                text = step.detail,
+                color = colors.textMuted,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+            )
+        }
     }
 }
 

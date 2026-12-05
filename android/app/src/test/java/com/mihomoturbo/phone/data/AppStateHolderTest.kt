@@ -34,6 +34,8 @@ import com.mihomoturbo.phone.core.RouteMatchInfo
 import com.mihomoturbo.phone.core.RpcEnvelope
 import com.mihomoturbo.phone.core.RpcMethods
 import com.mihomoturbo.phone.core.SelectProxyRequest
+import com.mihomoturbo.phone.core.SetGroupStrategyRequest
+import com.mihomoturbo.phone.core.SetGroupStrategyResult
 import com.mihomoturbo.phone.core.SetModeRequest
 import com.mihomoturbo.phone.core.SiteConnectivityReport
 import com.mihomoturbo.phone.core.SiteRouteItem
@@ -141,6 +143,34 @@ class AppStateHolderTest {
         assertEquals(1, state.vpns.size)
         assertTrue(state.geoStatus.ready)
         assertTrue(controller.tileSyncCount >= 1)
+    }
+
+    @Test
+    fun setGroupStrategy_supportsAllFivePresetsAndUpdatesToast() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val gateway = FakeCoreGateway()
+        val controller = FakeServiceController()
+        val holder = createHolder(gateway, controller, dispatcher)
+
+        holder.ensureInitialized()
+        advanceUntilIdle()
+
+        val cases = listOf(
+            "fine_grained" to "已切换至精细场景分流",
+            "overseas_only" to "已切换至仅代理海外（黑名单）",
+            "minimal" to "已切换至精简绕过大陆",
+            "subscription" to "已切换至订阅原始分组",
+            "smart" to "已切换至智能分流（绕过大陆）",
+        )
+        for ((strategy, expectedToast) in cases) {
+            holder.setGroupStrategy(strategy, if (strategy == "subscription") "sub-1" else "")
+            advanceUntilIdle()
+            val state = holder.uiState.value
+            assertEquals(strategy, state.config.groupStrategy)
+            assertEquals(strategy, state.status.groupStrategyActive)
+            assertEquals(expectedToast, state.toastEvent?.message)
+            assertFalse(state.toastEvent?.isError ?: true)
+        }
     }
 
     @Test
@@ -1188,6 +1218,18 @@ class AppStateHolderTest {
                     val req = CoreJson.decodeFromString(SelectProxyRequest.serializer(), payloadJson)
                     status = status.copy(selectedNode = req.proxy)
                     ok(ProxyRuntimeStatus.serializer(), status)
+                }
+                RpcMethods.SET_GROUP_STRATEGY -> {
+                    val req = CoreJson.decodeFromString(SetGroupStrategyRequest.serializer(), payloadJson)
+                    config = config.copy(
+                        groupStrategy = req.strategy,
+                        groupTemplateSourceId = req.templateSourceId,
+                    )
+                    status = status.copy(groupStrategyActive = req.strategy)
+                    ok(
+                        SetGroupStrategyResult.serializer(),
+                        SetGroupStrategyResult(config = config, status = status),
+                    )
                 }
                 RpcMethods.TEST_NODE_DELAY -> {
                     val req = CoreJson.decodeFromString(TestNodeDelayRequest.serializer(), payloadJson)

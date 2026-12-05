@@ -345,6 +345,10 @@ private fun MihomoMainShell(
                             stateHolder = stateHolder,
                             onRequestVpnPermission = onRequestVpnPermission,
                             onInstallUpdateApk = onInstallUpdateApk,
+                            onOpenGroupStrategy = {
+                                requestedSubTabName = SubscriptionTab.STRATEGY.name
+                                selectedTabName = MainTab.SUBSCRIPTIONS.name
+                            },
                         )
                     }
                 }

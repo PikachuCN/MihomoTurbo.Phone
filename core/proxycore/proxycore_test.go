@@ -823,3 +823,352 @@ func TestSessionTrafficTotalsAndRingClear(t *testing.T) {
 		t.Fatalf("expected empty ring after clear, got %d", len(ring.Snapshot()))
 	}
 }
+
+func TestBuildRuntimeConfigAllBuiltinStrategies(t *testing.T) {
+	if err := InitHomeDir(t.TempDir()); err != nil {
+		t.Fatalf("InitHomeDir failed: %v", err)
+	}
+
+	strategies := []struct {
+		id              string
+		wantGroups      []string
+		forbidGroups    []string
+		wantGeoIPRule   string // expected GEOIP,CN rule when HasVerifiedGeoIP=true (empty means forbidden)
+		wantMatchRule   string
+		wantDefaults    map[string]string
+		wantProfilePart string
+	}{
+		{
+			id:              model.GroupStrategySmart,
+			wantGroups:      []string{GroupNameMain, GroupNameAI, GroupNameStreaming, GroupNameFallback, "香港节点", "美国节点"},
+			forbidGroups:    []string{GroupNameDevGoogle, GroupNameSocial, GroupNameAppleMicrosoft, GroupNameDomestic},
+			wantGeoIPRule:   "GEOIP,CN,DIRECT",
+			wantMatchRule:   "MATCH," + GroupNameFallback,
+			wantProfilePart: "智能分流",
+			wantDefaults: map[string]string{
+				GroupNameAI:        "美国 BGP 01",
+				GroupNameStreaming: GroupNameMain,
+				GroupNameFallback:  GroupNameMain,
+			},
+		},
+		{
+			id: model.GroupStrategyFineGrained,
+			wantGroups: []string{
+				GroupNameMain,
+				GroupNameAI,
+				GroupNameStreaming,
+				GroupNameDevGoogle,
+				GroupNameSocial,
+				GroupNameAppleMicrosoft,
+				GroupNameDomestic,
+				GroupNameFallback,
+				"香港节点",
+				"美国节点",
+			},
+			wantGeoIPRule:   "GEOIP,CN," + GroupNameDomestic,
+			wantMatchRule:   "MATCH," + GroupNameFallback,
+			wantProfilePart: "精细场景",
+			wantDefaults: map[string]string{
+				GroupNameAI:             "美国 BGP 01",
+				GroupNameStreaming:      GroupNameMain,
+				GroupNameDevGoogle:      GroupNameMain,
+				GroupNameSocial:         GroupNameMain,
+				GroupNameAppleMicrosoft: "DIRECT",
+				GroupNameDomestic:       "DIRECT",
+				GroupNameFallback:       GroupNameMain,
+			},
+		},
+		{
+			id:              model.GroupStrategyOverseasOnly,
+			wantGroups:      []string{GroupNameMain, GroupNameAI, GroupNameStreaming, "香港节点", "美国节点"},
+			forbidGroups:    []string{GroupNameDevGoogle, GroupNameSocial, GroupNameAppleMicrosoft, GroupNameDomestic, GroupNameFallback},
+			wantGeoIPRule:   "",
+			wantMatchRule:   "MATCH,DIRECT",
+			wantProfilePart: "仅代理海外",
+			wantDefaults: map[string]string{
+				GroupNameAI:        "美国 BGP 01",
+				GroupNameStreaming: GroupNameMain,
+			},
+		},
+		{
+			id:              model.GroupStrategyMinimal,
+			wantGroups:      []string{GroupNameMain, "香港节点", "美国节点"},
+			forbidGroups:    []string{GroupNameAI, GroupNameStreaming, GroupNameDevGoogle, GroupNameSocial, GroupNameAppleMicrosoft, GroupNameDomestic, GroupNameFallback},
+			wantGeoIPRule:   "GEOIP,CN,DIRECT",
+			wantMatchRule:   "MATCH," + GroupNameMain,
+			wantProfilePart: "精简分流",
+			wantDefaults:    map[string]string{},
+		},
+	}
+
+	for _, tc := range strategies {
+		t.Run(tc.id, func(t *testing.T) {
+			cfg := model.DefaultMobileConfig()
+			cfg.GroupStrategy = tc.id
+			cfg.BypassLan = true
+
+			builtWithGeo, err := BuildRuntimeConfig(BuildInput{
+				Nodes:            sampleNodes(),
+				Config:           cfg,
+				HasVerifiedGeoIP: true,
+				TunFD:            0,
+			})
+			if err != nil {
+				t.Fatalf("BuildRuntimeConfig(%s, geo=true) failed: %v", tc.id, err)
+			}
+			if builtWithGeo.GroupStrategyActive != tc.id {
+				t.Fatalf("GroupStrategyActive = %q, want %q", builtWithGeo.GroupStrategyActive, tc.id)
+			}
+			if !strings.Contains(builtWithGeo.ActiveProfileLabel, tc.wantProfilePart) {
+				t.Fatalf("ActiveProfileLabel %q missing %q", builtWithGeo.ActiveProfileLabel, tc.wantProfilePart)
+			}
+
+			// Every built-in group must strictly be pure manual select & zero emoji.
+			for gName, gType := range builtWithGeo.GroupTypes {
+				if gType != "select" {
+					t.Fatalf("strategy %s generated forbidden non-select group %q (%q)", tc.id, gName, gType)
+				}
+				for _, r := range gName {
+					if r >= 0x1F000 || unicode.Is(unicode.So, r) {
+						t.Fatalf("strategy %s group name %q contains forbidden emoji/symbol", tc.id, gName)
+					}
+				}
+			}
+
+			for _, wg := range tc.wantGroups {
+				if !slices.Contains(builtWithGeo.GroupOrder, wg) {
+					t.Fatalf("strategy %s missing group %q in order %v", tc.id, wg, builtWithGeo.GroupOrder)
+				}
+			}
+			for _, fg := range tc.forbidGroups {
+				if slices.Contains(builtWithGeo.GroupOrder, fg) {
+					t.Fatalf("strategy %s should not contain group %q in order %v", tc.id, fg, builtWithGeo.GroupOrder)
+				}
+			}
+
+			// Primary group must not reference scenario groups (clean 3-layer acyclic DAG).
+			for _, forbiddenRef := range []string{GroupNameAI, GroupNameStreaming, GroupNameDevGoogle, GroupNameSocial, GroupNameAppleMicrosoft, GroupNameDomestic, GroupNameFallback} {
+				if slices.Contains(builtWithGeo.GroupMembers[GroupNameMain], forbiddenRef) {
+					t.Fatalf("strategy %s primary group must not reference %q: %v", tc.id, forbiddenRef, builtWithGeo.GroupMembers[GroupNameMain])
+				}
+			}
+
+			for gName, wantFirst := range tc.wantDefaults {
+				members := builtWithGeo.GroupMembers[gName]
+				if len(members) == 0 || members[0] != wantFirst {
+					t.Fatalf("strategy %s group %q default = %v, want first=%q", tc.id, gName, members, wantFirst)
+				}
+			}
+
+			var doc struct {
+				Rules []string `yaml:"rules"`
+			}
+			if err := yaml.Unmarshal([]byte(builtWithGeo.YAML), &doc); err != nil {
+				t.Fatalf("unmarshal YAML failed: %v", err)
+			}
+			if len(doc.Rules) == 0 {
+				t.Fatalf("strategy %s compiled empty rules", tc.id)
+			}
+			if last := doc.Rules[len(doc.Rules)-1]; last != tc.wantMatchRule {
+				t.Fatalf("strategy %s last rule = %q, want %q", tc.id, last, tc.wantMatchRule)
+			}
+
+			// Verify every non-GEOIP / non-MATCH offline rule parses cleanly in Mihomo and has zero duplicates.
+			seenRules := make(map[string]struct{}, len(doc.Rules))
+			for _, line := range doc.Rules {
+				if _, dup := seenRules[line]; dup {
+					t.Fatalf("strategy %s emitted duplicate rule %q", tc.id, line)
+				}
+				seenRules[line] = struct{}{}
+				parts := splitTopLevelCSV(line)
+				if len(parts) < 2 {
+					t.Fatalf("malformed rule %q", line)
+				}
+				rType := strings.ToUpper(parts[0])
+				if rType == "MATCH" || rType == "GEOIP" {
+					continue
+				}
+				if !validateMihomoOfflineRule(rType, parts[1], parts[2], parts[3:]) {
+					t.Fatalf("strategy %s emitted invalid Mihomo offline rule %q", tc.id, line)
+				}
+			}
+
+			// Verify specificity & ordering invariants.
+			if tc.wantGeoIPRule != "" {
+				if !slices.Contains(doc.Rules, tc.wantGeoIPRule) {
+					t.Fatalf("strategy %s missing expected %q rule (must omit no-resolve)", tc.id, tc.wantGeoIPRule)
+				}
+				if slices.Contains(doc.Rules, tc.wantGeoIPRule+",no-resolve") {
+					t.Fatalf("strategy %s must NOT add no-resolve to %q", tc.id, tc.wantGeoIPRule)
+				}
+				idxGemini := indexRulePrefix(doc.Rules, "DOMAIN-SUFFIX,gemini.google.com,")
+				idxYoutube := indexRulePrefix(doc.Rules, "DOMAIN-SUFFIX,youtube.com,")
+				idxGoogle := indexRulePrefix(doc.Rules, "DOMAIN-SUFFIX,google.com,")
+				idxBaidu := indexRulePrefix(doc.Rules, "DOMAIN-SUFFIX,baidu.com,")
+				idxGeoCN := slices.Index(doc.Rules, tc.wantGeoIPRule)
+				if !(idxGemini >= 0 && idxYoutube > idxGemini && idxGoogle > idxYoutube && idxBaidu > idxGoogle && idxGeoCN > idxBaidu) {
+					t.Fatalf("strategy %s rule precedence broken: gemini=%d youtube=%d google=%d baidu=%d geoCN=%d",
+						tc.id, idxGemini, idxYoutube, idxGoogle, idxBaidu, idxGeoCN)
+				}
+			} else {
+				for _, r := range doc.Rules {
+					if strings.HasPrefix(r, "GEOIP,CN,") {
+						t.Fatalf("strategy %s should not emit GEOIP,CN rule, got %q", tc.id, r)
+					}
+				}
+			}
+
+			// Verify offline-safe parsing when HasVerifiedGeoIP=false (no Country.mmdb present).
+			builtNoGeo, err := BuildRuntimeConfig(BuildInput{
+				Nodes:            sampleNodes(),
+				Config:           cfg,
+				HasVerifiedGeoIP: false,
+				TunFD:            0,
+			})
+			if err != nil {
+				t.Fatalf("BuildRuntimeConfig(%s, geo=false) failed: %v", tc.id, err)
+			}
+			if strings.Contains(builtNoGeo.YAML, "GEOIP,CN,") {
+				t.Fatalf("strategy %s emitted GEOIP,CN when HasVerifiedGeoIP=false", tc.id)
+			}
+			if _, err := executor.ParseWithBytes([]byte(builtNoGeo.YAML)); err != nil {
+				t.Fatalf("Mihomo executor.ParseWithBytes failed for strategy %s: %v", tc.id, err)
+			}
+		})
+	}
+}
+
+func indexRulePrefix(rules []string, prefix string) int {
+	for i, r := range rules {
+		if strings.HasPrefix(r, prefix) {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestListProxyGroupsOfflineInvalidSelectionFallback(t *testing.T) {
+	home := t.TempDir()
+	cfg := model.DefaultMobileConfig()
+	cfg.GroupStrategy = model.GroupStrategySmart
+	cfg.SelectedNodes = map[string]string{
+		GroupNameStreaming: "已删除的旧节点",
+		GroupNameFallback:  "不存在的策略组",
+	}
+	mgr := NewManager(home, cfg)
+
+	groups := mgr.ListProxyGroups(BuildInput{
+		Nodes:  sampleNodes(),
+		Config: cfg,
+	})
+	byName := make(map[string]model.ProxyGroupView, len(groups))
+	for _, g := range groups {
+		byName[g.Name] = g
+	}
+
+	for _, gName := range []string{GroupNameStreaming, GroupNameFallback} {
+		g, ok := byName[gName]
+		if !ok {
+			t.Fatalf("expected group %q in offline ListProxyGroups", gName)
+		}
+		if g.Now != GroupNameMain {
+			t.Fatalf("expected stale selection in %q to fall back to %q, got %q", gName, GroupNameMain, g.Now)
+		}
+		selectedCount := 0
+		for _, item := range g.Items {
+			if item.Selected {
+				selectedCount++
+			}
+		}
+		if selectedCount != 1 {
+			t.Fatalf("expected exactly 1 selected item in %q after fallback, got %d", gName, selectedCount)
+		}
+	}
+}
+
+func TestMatchRouteAcrossBuiltinStrategies(t *testing.T) {
+	home := t.TempDir()
+	baseCfg := model.DefaultMobileConfig()
+	baseCfg.MixedPort = allocateFreePort(t)
+	baseCfg.Mode = "rule"
+	baseCfg.BypassLan = true
+	mgr := NewManager(home, baseCfg)
+	defer func() { _, _ = mgr.Stop() }()
+
+	type routeExpect struct {
+		host       string
+		wantGroup  string
+		wantAction string
+	}
+
+	cases := []struct {
+		strategy string
+		checks   []routeExpect
+	}{
+		{
+			strategy: model.GroupStrategySmart,
+			checks: []routeExpect{
+				{host: "chatgpt.com", wantGroup: GroupNameAI, wantAction: "proxy"},
+				{host: "www.netflix.com", wantGroup: GroupNameStreaming, wantAction: "proxy"},
+				{host: "github.com", wantGroup: GroupNameMain, wantAction: "proxy"},
+				{host: "x.com", wantGroup: GroupNameMain, wantAction: "proxy"},
+				{host: "www.baidu.com", wantGroup: "DIRECT", wantAction: "direct"},
+				{host: "www.xiaohongshu.com", wantGroup: "DIRECT", wantAction: "direct"},
+				{host: "unknown-overseas.example", wantGroup: GroupNameFallback, wantAction: "proxy"},
+			},
+		},
+		{
+			strategy: model.GroupStrategyFineGrained,
+			checks: []routeExpect{
+				{host: "gemini.google.com", wantGroup: GroupNameAI, wantAction: "proxy"},
+				{host: "www.youtube.com", wantGroup: GroupNameStreaming, wantAction: "proxy"},
+				{host: "github.com", wantGroup: GroupNameDevGoogle, wantAction: "proxy"},
+				{host: "x.com", wantGroup: GroupNameSocial, wantAction: "proxy"},
+				{host: "captive.apple.com", wantGroup: GroupNameAppleMicrosoft, wantAction: "direct"},
+				{host: "www.baidu.com", wantGroup: GroupNameDomestic, wantAction: "direct"},
+				{host: "unknown-overseas.example", wantGroup: GroupNameFallback, wantAction: "proxy"},
+			},
+		},
+		{
+			strategy: model.GroupStrategyOverseasOnly,
+			checks: []routeExpect{
+				{host: "claude.ai", wantGroup: GroupNameAI, wantAction: "proxy"},
+				{host: "www.spotify.com", wantGroup: GroupNameStreaming, wantAction: "proxy"},
+				{host: "github.com", wantGroup: GroupNameMain, wantAction: "proxy"},
+				{host: "www.baidu.com", wantGroup: "DIRECT", wantAction: "direct"},
+				{host: "unknown-domestic.example", wantGroup: "DIRECT", wantAction: "direct"},
+			},
+		},
+		{
+			strategy: model.GroupStrategyMinimal,
+			checks: []routeExpect{
+				{host: "chatgpt.com", wantGroup: GroupNameMain, wantAction: "proxy"},
+				{host: "www.netflix.com", wantGroup: GroupNameMain, wantAction: "proxy"},
+				{host: "www.xiaohongshu.com", wantGroup: "DIRECT", wantAction: "direct"},
+				{host: "unknown-overseas.example", wantGroup: GroupNameMain, wantAction: "proxy"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.strategy, func(t *testing.T) {
+			cfg := baseCfg
+			cfg.GroupStrategy = tc.strategy
+			_, err := mgr.Start(context.Background(), 0, BuildInput{
+				Nodes:            sampleNodes(),
+				Config:           cfg,
+				HasVerifiedGeoIP: false,
+			})
+			if err != nil {
+				t.Fatalf("mgr.Start(%s) failed: %v", tc.strategy, err)
+			}
+			for _, chk := range tc.checks {
+				info := mgr.MatchRoute(context.Background(), chk.host, 443)
+				if info.TargetGroup != chk.wantGroup || info.Action != chk.wantAction {
+					t.Fatalf("strategy=%s host=%s got target=%q action=%q (rule=%s chains=%v), want target=%q action=%q",
+						tc.strategy, chk.host, info.TargetGroup, info.Action, info.RuleDisplay, info.Chains, chk.wantGroup, chk.wantAction)
+				}
+			}
+		})
+	}
+}

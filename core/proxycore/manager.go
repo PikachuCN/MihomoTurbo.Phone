@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -710,7 +711,7 @@ func (m *Manager) ListProxyGroups(input BuildInput) []model.ProxyGroupView {
 		for _, gName := range built.GroupOrder {
 			members := built.GroupMembers[gName]
 			now := activeCfg.SelectedNodes[gName]
-			if now == "" && len(members) > 0 {
+			if len(members) > 0 && (now == "" || !slices.Contains(members, now)) {
 				now = members[0]
 			}
 			items := make([]model.ProxyItemView, 0, len(members))
@@ -1763,6 +1764,16 @@ func groupIconKey(groupName string) string {
 		return "sparkles"
 	case GroupNameStreaming:
 		return "tv"
+	case GroupNameDevGoogle:
+		return "code"
+	case GroupNameSocial:
+		return "message-circle"
+	case GroupNameAppleMicrosoft:
+		return "layers"
+	case GroupNameDomestic:
+		return "home"
+	case GroupNameFallback:
+		return "compass"
 	default:
 		if strings.HasSuffix(groupName, "节点") {
 			return "map-pin"
